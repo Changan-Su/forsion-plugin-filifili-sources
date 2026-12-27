@@ -197,7 +197,8 @@ const core = (() => {
   // ── 规则 ─────────────────────────────────────────────────────────────────
   /** 引擎认得的最高规则级别。更高的可能带着这里不认识的写法，不硬跑。 */
   const LEVEL = 10
-  const hostOf = (u) => { try { const x = new URL(u); return x.protocol === 'https:' ? x.hostname : '' } catch { return '' } }
+  /** Forsion 只访问缺省端口的 https，别的都算不认识的网址。 */
+  const hostOf = (u) => { try { const x = new URL(u); return x.protocol === 'https:' && !x.port ? x.hostname : '' } catch { return '' } }
   /** Forsion 只走 https：规则里写 http 的换成 https 试。 */
   const secure = (u) => str(u).trim().replace(/^http:\/\//i, 'https://')
   const link = (href, base) => { try { const u = new URL(secure(href), base); if (u.protocol === 'http:') u.protocol = 'https:'; return u.protocol === 'https:' ? u.href : '' } catch { return '' } }
@@ -313,7 +314,7 @@ const core = (() => {
     if (rows || (!r.api.search && o.titles?.some((t) => norm(t).length > 1 && [...(doc.querySelectorAll?.('a[href]') || [])].slice(0, 3000).some((a) => norm(a.textContent).includes(norm(t)))))) throw fail('stale')
     return []
   }
-  function readShow(r, doc, at, hit) {
+  function readShow(r, doc, at, hit, html) {
     const roads = [], tick = budget()
     const push = (name, eps) => { if (eps.length && roads.length < MAX_ROADS) roads.push({ name: line(name).slice(0, 40), eps: eps.slice(0, MAX_EPS) }) }
     if (!r.api.chapters) {
@@ -328,7 +329,7 @@ const core = (() => {
         cut(one(doc, c.roadEpisodesPath), c.roadSeparator, '$$$').forEach((group, g) => push(names[g] || '', cut(group, c.episodeSeparator, '#').filter((x) => x.trim()).slice(0, MAX_EPS).map((x, i) => { const sep = str(c.fieldSeparator) || '$', k = x.indexOf(sep); return { label: line(k < 0 ? String(i + 1) : x.slice(0, k)).slice(0, 120), url: page(k < 0 ? x : x.slice(k + sep.length), g, i) } }).filter((e) => e.url)))
       } else pick(doc, c.roadsPath).slice(0, MAX_ROADS).forEach((road, g) => push(str(c.roadNamePath) ? one(road, c.roadNamePath) : '', pick(road, str(c.episodesPath) || '$.episodes[*]').slice(0, MAX_EPS).map((e, i) => ({ label: line(one(e, c.episodeNamePath)).slice(0, 120) || String(i + 1), url: page(str(c.episodeUrlPath) ? one(e, c.episodeUrlPath) : '', g, i) })).filter((e) => e.url)))
     }
-    if (!roads.length) throw fail(!r.api.chapters && wantsCheck(r, doc, '') ? 'check' : 'stale')
+    if (!roads.length) throw fail(!r.api.chapters && wantsCheck(r, doc, html) ? 'check' : 'stale')
     return roads
   }
 
@@ -393,6 +394,9 @@ const core = (() => {
   /** 换到第 to 位。 */
   const moveRule = (name, to) => (doc) => { const i = doc.rules.findIndex((x) => nameOf(x) === name); if (i < 0 || to < 0 || to >= doc.rules.length || to === i) return null; const rules = [...doc.rules]; const [it] = rules.splice(i, 1); rules.splice(to, 0, it); return { ...doc, rules } }
   const putRepo = (url, patch) => (doc) => ({ ...doc, repos: doc.repos.some((x) => x.url === url) ? doc.repos.map((x) => (x.url === url ? { ...x, ...patch } : x)) : [...doc.repos, { url, on: true, ...patch }] })
+  /** 自动更新用的：等网站回话的时候，用户可能已经删了这条规则或取消了订阅，那就不再加回来。 */
+  const renewRules = (url, items, now) => (doc) => { const own = items.filter(({ raw }) => doc.rules.some((x) => x.from === url && nameOf(x) === line(raw.name).slice(0, 60))); return own.length ? putRules(own, now)(doc) : null }
+  const touchRepo = (url, patch) => (doc) => (doc.repos.some((x) => x.url === url) ? putRepo(url, patch)(doc) : null)
   const dropRepo = (url) => (doc) => (doc.repos.some((x) => x.url === url) ? { ...doc, repos: doc.repos.filter((x) => x.url !== url), rules: doc.rules.map((x) => { if (x.from !== url) return x; const { from, ...rest } = x; return rest }) } : null)
   const putPick = (show, pick) => (doc) => { const picks = { ...doc.picks }; if (pick) picks[show] = pick; else delete picks[show]; return { ...doc, picks } }
   /** t = 放到第几秒；0 = 看完了或从头来，不留。只留最近的几千条。 */
@@ -410,7 +414,7 @@ const core = (() => {
 
   return {
     isObj, line, fail, budget, compile, select, evaluate, jsonPath, pick, LEVEL, rule, hostsOf, hostOf, readRules, repoUrl, readIndex, newer, searchRequest, showRequest, readSearch, readShow, wantsCheck,
-    norm, season, score, ranked, keywords, epNumber, findEpisode, findRoad, latest, WATCHED_AT, LIMIT, MAX_POS, blank, parse, sizeOf, nameOf, putRules, editRule, dropRule, moveRule, putRepo, dropRepo, putPick, putPos, posOf, watched, clock,
+    norm, season, score, ranked, keywords, epNumber, findEpisode, findRoad, latest, WATCHED_AT, LIMIT, MAX_POS, blank, parse, sizeOf, nameOf, putRules, editRule, dropRule, moveRule, putRepo, renewRules, touchRepo, dropRepo, putPick, putPos, posOf, watched, clock,
   }
 })()
 
@@ -495,6 +499,7 @@ const errText = (e) => ({
   'no-pick': () => L('这部番还没有选片源。', 'No source chosen for this show yet.'),
   'no-player': () => L('这个版本的 Forsion 不能在里面播放。', "This version of Forsion can't play it here."),
   'rule-gone': () => L('这个片源的规则已经停用或删除。', "This source's rule was turned off or removed."),
+  'sites-unreadable': () => L('网站许可的记录读不出来，现在不能访问你添加的网站。', "The saved website permissions can't be read, so the websites you added can't be accessed."),
   unreadable: () => L('你的规则和播放记录读不出来，所以先停住，没有改动它。重启 Forsion 再试。', "Your rules and playback records can't be read, so nothing was changed. Restart Forsion and try again."),
   restart: () => L('规则和播放记录刚才读不出来过。为了不盖掉它，重启 Forsion 之后才能改。', "Your records couldn't be read earlier. To avoid overwriting them, restart Forsion before making changes."),
   damaged: () => L('你的规则和播放记录格式不对，所以先停住，没有改动它。', 'Your rules and playback records are in an unexpected format, so nothing was changed.'),
@@ -512,14 +517,14 @@ const itemOf = (name) => state.doc?.rules.find((x) => core.nameOf(x) === name)
 const active = () => (state.doc?.rules || []).filter((x) => x.on !== false)
 const can = (host) => state.sites.get(host) === 'allowed'
 async function readSites() {
-  if (!ctx.sites) return
+  if (!ctx.sites || off.signal.aborted) return
   try { state.sites = new Map((await ctx.sites.list()).map((x) => [x.host, x.state])); state.sitesErr = false } catch { state.sites = new Map(); state.sitesErr = true }
   publish()
 }
 /** 请用户允许这些网站。返回 false = 还有没允许的。答过的不会再问。 */
 async function allow(sites, opts) {
   const list = [...new Map(sites.filter((s) => !can(s.host)).map((s) => [s.host, s])).values()]
-  for (let i = 0; i < list.length; i += 20) { try { await ctx.sites.request(list.slice(i, i + 20), opts) } catch (e) { if (e.code !== 'sites_failed') console.warn('[sources]', e) } }
+  for (let i = 0; i < list.length && !off.signal.aborted; i += 20) { try { await ctx.sites.request(list.slice(i, i + 20), opts) } catch (e) { if (e.code !== 'sites_failed') console.warn('[sources]', e) } }
   await readSites()
   return sites.every((s) => can(s.host))
 }
@@ -537,8 +542,10 @@ function decode(res) {
   const head = new TextDecoder('latin1').decode(res.bytes.slice(0, 2048)), name = /charset=["']?([\w-]+)/i.exec(res.headers['content-type'] || '')?.[1] || /<meta[^>]+charset=["']?([\w-]+)/i.exec(head)?.[1] || 'utf-8'
   try { return new TextDecoder(name).decode(res.bytes) } catch { return new TextDecoder().decode(res.bytes) }
 }
+/** 正常的搜索页和选集页远小于这个。更大的不解析，免得卡住界面。 */
+const PAGE_MAX = 4e6
 async function get(req, signal) {
-  if (signal?.aborted) throw core.fail('stopped')
+  if (signal?.aborted || off.signal.aborted) throw core.fail('stopped')
   const headers = { ...req.headers }, host = core.hostOf(req.url)
   if (!headers['user-agent'] || checked.has(host)) headers['user-agent'] = navigator.userAgent
   let res
@@ -546,7 +553,8 @@ async function get(req, signal) {
     if (e.code === 'net_domain_not_declared') throw core.fail('need-site', { host: e.host || host })
     throw core.fail(e.code === 'net_timeout' ? 'timeout' : 'offline')
   }
-  if (signal?.aborted) throw core.fail('stopped')
+  if (signal?.aborted || off.signal.aborted) throw core.fail('stopped')
+  if (res.bytes.length > PAGE_MAX) throw core.fail('stale')
   if ([401, 403, 429, 503].includes(res.status)) throw core.fail('check', { page: res.url, status: res.status })
   if (res.status >= 400) throw core.fail('http', { status: res.status })
   return res
@@ -568,7 +576,7 @@ const chapters = new Map() // 规则名 + 网址 → { at, roads }
 async function roadsOf(rule, hit, { fresh, signal } = {}) {
   const k = `${rule.name}\n${rule.version}\n${hit.url}`, had = chapters.get(k)
   if (had && !fresh && Date.now() - had.at < 20 * 60e3) return had.roads
-  const p = await page(core.showRequest(rule, hit), rule.api.chapters, signal), roads = core.readShow(rule, p.doc, p.url, hit)
+  const p = await page(core.showRequest(rule, hit), rule.api.chapters, signal), roads = core.readShow(rule, p.doc, p.url, hit, p.html)
   chapters.set(k, { at: Date.now(), roads })
   if (chapters.size > 200) chapters.delete(chapters.keys().next().value)
   return roads
@@ -638,7 +646,7 @@ async function passCheck(url) {
 
 // ── 规则仓库 ───────────────────────────────────────────────────────────────
 const getIndex = async (url) => { const p = await page({ url, method: 'GET', headers: { accept: 'application/json' } }, true).catch((e) => { throw e.code === 'stale' ? core.fail('not-index') : e }); return core.readIndex(p.doc, url) }
-async function getRule(x) { if (x.raw) return x.raw; const p = await page({ url: x.url, method: 'GET', headers: { accept: 'application/json' } }, true); core.rule(p.doc); return p.doc }
+async function getRule(x) { if (x.raw) return x.raw; const p = await page({ url: x.url, method: 'GET', headers: { accept: 'application/json' } }, true); if (core.rule(p.doc).name !== core.line(x.name).slice(0, 60)) throw core.fail('not-rule'); return p.doc }
 /** 看仓库里有没有更新的。auto = 每天一次的那种：直接换上；换了域名的照样要用户允许才会访问。 */
 async function checkRepos({ auto } = {}) {
   if (state.checking || !state.doc || !ctx.sites) return
@@ -648,6 +656,7 @@ async function checkRepos({ auto } = {}) {
   let found = 0, failed = 0
   try {
     for (const repo of due) {
+      if (off.signal.aborted) return
       try {
         const index = await getIndex(repo.url), fresh = []
         for (const it of state.doc.rules.filter((x) => x.from === repo.url)) {
@@ -655,9 +664,9 @@ async function checkRepos({ auto } = {}) {
           if (!x || !core.newer(x.version, core.line(it.raw.version))) continue
           try { const raw = await getRule(x); core.rule(raw); fresh.push({ raw, from: repo.url }) } catch (e) { state.updates.set(x.name, { version: x.version, err: e }) }
         }
-        if (fresh.length) { await change(core.putRules(fresh, Date.now())); found += fresh.length; for (const f of fresh) { state.updates.delete(core.line(f.raw.name)); state.status.delete(core.line(f.raw.name)) } }
-        await change(core.putRepo(repo.url, { at: Date.now() }))
-      } catch (e) { failed++; if (auto) await change(core.putRepo(repo.url, { at: Date.now() - 20 * HOUR })).catch(() => {}); console.warn('[sources] repo', e.code || e) }
+        if (fresh.length) { const now = await change(core.renewRules(repo.url, fresh, Date.now())); found += fresh.filter((f) => now.rules.some((x) => x.raw === f.raw)).length; for (const f of fresh) { state.updates.delete(core.line(f.raw.name)); state.status.delete(core.line(f.raw.name)) } }
+        await change(core.touchRepo(repo.url, { at: Date.now() }))
+      } catch (e) { if (off.signal.aborted) return; failed++; if (auto) await change(core.touchRepo(repo.url, { at: Date.now() - 20 * HOUR })).catch(() => {}); console.warn('[sources] repo', e.code || e) }
     }
   } finally { state.checking = false; publish() }
   if (!auto) toast(found ? L(`更新了 ${found} 条规则`, `Updated ${found} ${found === 1 ? 'rule' : 'rules'}`) : failed ? L('规则仓库没连上，稍后再试。', "Couldn't reach the rule repository. Try again later.") : L('都是最新的', 'Everything is up to date'), { key: 'repo', ...(failed && !found ? { level: 'warning' } : {}) })
@@ -677,6 +686,8 @@ function play(show, n, o = {}) {
 }
 const current = (j) => j === job && !j.stop.signal.aborted
 function stopWith(j, e) { if (j !== job || off.signal.aborted) return; if (!e.code) console.error('[sources]', e); Object.assign(state.play, { phase: 'error', err: e.code ? e : core.fail('no-video') }); publish() }
+/** 界面上写的番名。title 是搜索用的中文名。 */
+const nameIn = (info) => info?.name || info?.title || ''
 const epOf = (info, n) => info?.episodes?.find((x) => x.n === n)
 async function find(j, p, { again } = {}) {
   const alive = () => { if (!current(j)) throw core.fail('stopped') }
@@ -686,6 +697,7 @@ async function find(j, p, { again } = {}) {
   if (err) throw err
   if (!rule) throw core.fail('rule-gone')
   p.rule = rule.name; p.page = pick.url
+  if (state.sitesErr) { await readSites(); if (state.sitesErr) throw core.fail('sites-unreadable'); alive() }
   if (missing(rule)) { await allowRules([rule.name]); const host = missing(rule); if (host) throw core.fail('need-site', { host }) }
   alive()
   const why = L('打开播放页时跳到了这个网站', 'The page was redirected here'), label = epOf(p.info, p.n)?.label ?? p.n
@@ -728,10 +740,15 @@ async function playerError(j, e) {
   if (e.position > 0) p.pos = e.position
   const retry = () => { p.startAt = p.pos; p.source = j.found[j.turn]; p.phase = 'ready'; p.key = {}; publish() }
   if (e.reason === 'not-allowed') {
+    await readSites()
+    if (!current(j)) return
+    // 网站本身刚被收回：不再接着问视频网址，停下说明。
+    const page = core.hostOf(p.page)
+    if (j.found[j.turn]?.id && !can(page)) return stopWith(j, core.fail('need-site', { host: page }))
     const host = e.hosts?.[0] || '', from = followOf(j, p)
     if (!j.tries.asked.has(host)) {
       j.tries.asked.add(host); p.phase = 'asking'; p.host = host; publish()
-      const ok = await allow((e.hosts || []).map((h) => ({ host: h, reason: L(`《${p.info.title}》的视频放在这里`, `"${p.info.title}" is stored here`) })), from)
+      const ok = await allow((e.hosts || []).map((h) => ({ host: h, reason: L(`《${nameIn(p.info)}》的视频放在这里`, `"${nameIn(p.info)}" is stored here`) })), from)
       if (!current(j)) return
       if (ok) return retry()
     }
@@ -844,6 +861,7 @@ function panelParts(show) {
   if (!state.ready) return [head(''), { k: 'plain', cls: 'fls-row', html: `<div class="fls-rt"><small>${esc(L('正在读规则…', 'Reading your rules…'))}</small></div>` }]
   if (state.blocked && !doc) return [head(''), plain(errText({ code: state.blocked }), btn('reload', L('再读一次', 'Read again')))]
   if (!ctx.sites) return [head(''), plain(L('这个版本的 Forsion 还不能搜片源，更新后再用。', "This version of Forsion can't search sources yet. Update it first."))]
+  if (state.sitesErr) return [head(''), plain(errText({ code: 'sites-unreadable' }), btn('sites', L('再读一次', 'Read again')))]
   if (!doc.rules.length) return [head(''), plain(L('还没有规则。加一条，就能在这里搜这部番。', 'No rules yet. Add one to search for this show here.'), btn('add', L('添加规则', 'Add rules'), 'plus'))]
   if (pick && !run) {
     const n = show.next, gone = !names.includes(pick.rule), ep = epOf(show, n), pos = core.posOf(doc, show.id, n), wait = ep?.aired === false, label = ep?.label ?? n
@@ -857,7 +875,7 @@ function panelParts(show) {
 function panelAct(show, k, x, el) {
   const run = state.runs.get(show.id), r = run?.rows.get(x)
   ;({
-    add: () => addDialog(show), rules: () => ctx.openView('rules'), reload: () => load(), settings: openSettings,
+    add: () => addDialog(show), rules: () => ctx.openView('rules'), reload: () => load(), sites: () => readSites(), settings: openSettings,
     search: () => search(show, run?.word), back: () => { run?.stop.abort(); state.runs.delete(show.id); publish() },
     play: () => play(show.id, Number(x)), use: () => busy(el, () => choose(show, x, r.hits[0])), hits: () => resultsDialog(show, x, r), word: () => wordDialog(show),
     allow: async () => { await allowRules([x]); if (run) searchOne(run, x) }, again: () => searchOne(run, x), fix: () => fixDialog(show, x, r),
@@ -887,6 +905,7 @@ const icons = (el) => { for (const i of el.querySelectorAll('[data-ic]')) { cons
 
 /** 添加规则。规则内容、文件和网址都认；全程不联网，直到用户按「下一步」。 */
 function addDialog(show) {
+  if (!ctx.sites) return toast(L('这个版本的 Forsion 还不能搜片源，更新后再用。', "This version of Forsion can't search sources yet. Update it first."), { level: 'warning', key: 'rules' })
   let got = { rules: [], bad: [], links: [] }, area, note
   const next = { label: L('下一步', 'Next'), primary: true, disabled: true, run: () => go() }
   const read = () => {
@@ -909,7 +928,7 @@ function addDialog(show) {
       el.innerHTML = `<textarea class="fls-in" rows="9" spellcheck="false" autocomplete="off" aria-label="${esc(L('规则内容或链接', 'Rules or a link'))}"></textarea><p class="fls-note" role="status"></p><div class="fls-line">${btn('file', L('从文件导入', 'Import a file'), 'file-text')}${btn('repo', L('订阅规则仓库', 'Subscribe to a repository'), 'link')}<input type="file" accept=".json,.txt,application/json,text/plain" multiple hidden></div><p class="fls-tip">${esc(L('规则指向别人的网站，上面的视频可能没有授权，能不能看请你自己判断。规则只写「在页面哪里找」，不能带程序。', 'Rules point to websites run by others. Their videos may not be authorized, so decide for yourself whether to watch. A rule only says where to look on a page. It can’t contain code.'))}</p>`
       icons(el); area = el.querySelector('textarea'); note = el.querySelector('.fls-note'); const file = el.querySelector('input')
       area.addEventListener('input', read)
-      file.addEventListener('change', async () => { const texts = await Promise.all([...file.files].slice(0, 50).filter((f) => f.size < 2e6).map((f) => f.text())); const all = texts.flatMap((t) => { try { const j = JSON.parse(t); return Array.isArray(j) ? j : [j] } catch { return [t] } }); area.value = all.every(core.isObj) ? JSON.stringify(all, null, 2) : texts.join('\n'); file.value = ''; read() })
+      file.addEventListener('change', async () => { const list = [...file.files], fit = list.filter((f) => f.size < 2e6).slice(0, 50); let texts; try { texts = await Promise.all(fit.map((f) => f.text())) } catch { file.value = ''; toast(L('这个文件读不出来。', "This file can't be read."), { level: 'error', key: 'rules' }); return } if (fit.length < list.length) toast(L(`有 ${list.length - fit.length} 个文件没读：一次最多 50 个，每个不超过 2 MB。`, `${list.length - fit.length} not read. Up to 50 files at a time, 2 MB each.`), { level: 'warning', key: 'rules' }); const all = texts.flatMap((t) => { try { const j = JSON.parse(t); return Array.isArray(j) ? j : [j] } catch { return [t] } }); area.value = all.every(core.isObj) ? JSON.stringify(all, null, 2) : texts.join('\n'); file.value = ''; read() })
       const un = listen(el, (k) => { if (k === 'file') file.click(); else { d.close(); repoDialog(show, got.links[0]) } })
       setTimeout(() => area.focus(), 60); return un
     },
@@ -997,6 +1016,7 @@ function ruleState(it) {
   if (it.on === false) return [L('停用', 'Off'), '']
   const { rule, err } = ruleOf(it)
   if (err) return [err.code === 'too-new' ? L('要新版本的片源拓展', 'Needs a newer version') : L('看不懂', "Can't be read"), 'bad']
+  if (state.sitesErr) return ['', '']
   const host = missing(rule)
   if (host) return state.sites.get(host) === 'refused' ? [L('没有允许', 'Not allowed'), 'warn'] : [L('还没允许', 'Not allowed yet'), 'warn']
   const s = state.status.get(rule.name)?.s
@@ -1006,18 +1026,21 @@ function rulesParts() {
   const doc = state.doc, top = { k: 'top', cls: 'fls-top', still: true, html: `<div class="fls-rt"><h2>${esc(L('片源规则', 'Source rules'))}</h2><small>${esc(L('搜片源时按这里的顺序。规则只写「在页面哪里找」，不能带程序。', 'Websites are searched in this order. A rule only says where to look on a page. It can’t contain code.'))}</small></div>${doc?.repos.length ? btn('check', state.checking ? L('正在检查…', 'Checking…') : L('检查更新', 'Check for updates'), 'refresh', 'ghost', state.checking ? ' disabled' : '') : ''}${doc && !state.blocked ? btn('add', L('添加规则', 'Add rules'), 'plus', 'primary') : ''}` }
   if (!state.ready) return [top]
   const bar = state.blocked ? [{ k: 'bar', cls: 'fls-card', html: `<div class="fls-row"><div class="fls-rt"><small>${esc(errText({ code: state.blocked }))}</small></div>${state.blocked === 'restart' ? '' : btn('reload', L('再读一次', 'Read again'))}</div>` }] : []
+  if (!ctx.sites) bar.push({ k: 'old', cls: 'fls-card', html: `<div class="fls-row"><div class="fls-rt"><small>${esc(L('这个版本的 Forsion 还不能搜片源，更新后再用。', "This version of Forsion can't search sources yet. Update it first."))}</small></div></div>` })
+  else if (state.sitesErr) bar.push({ k: 'sites', cls: 'fls-card', html: `<div class="fls-row"><div class="fls-rt"><small>${esc(errText({ code: 'sites-unreadable' }))}</small></div>${btn('sites', L('再读一次', 'Read again'))}</div>` })
   if (!doc) return [top, ...bar]
   if (!doc.rules.length && !doc.repos.length) return [top, ...bar, { k: 'empty', cls: 'fls-empty', html: '<div></div>', sig: L(1, 2), live: (el) => { const h = ctx.ui.mountEmptyState(el.firstChild, { icon: 'globe', title: L('还没有规则', 'No rules yet'), line: L('规则告诉片源拓展去哪个网站、在页面哪里找番剧。这里不附带任何规则。', 'A rule says which website to search and where to look on its pages. None are included.'), action: { label: L('添加规则', 'Add rules'), run: () => addDialog(null) } }); return () => h.dispose() } }]
   const rows = doc.rules.map((it, i) => { const name = core.nameOf(it), [text, tone] = ruleState(it), host = core.hostOf(String(it.raw.baseURL).replace(/^http:/, 'https:')); return { k: `r:${name}`, cls: `fls-row fls-card${i ? '' : ' fls-first'}${i === doc.rules.length - 1 ? ' fls-last' : ''}${it.on === false ? ' fls-off' : ''}`, html: `<div class="fls-rt"><b>${esc(name)}</b><small>${esc([host, core.line(it.raw.version) ? L(`规则 ${core.line(it.raw.version)}`, `rule ${core.line(it.raw.version)}`) : ''].filter(Boolean).join(' · '))}</small></div><small${tone ? ` class="fls-${tone}"` : ''}>${esc(text)}</small>${ib(`menu:${name}`, 'more', L('更多', 'More'))}` } })
-  const repos = doc.repos.flatMap((x, i) => { const n = doc.rules.filter((r) => r.from === x.url).length, on = x.on !== false; return [{ k: `p:${x.url}`, cls: `fls-row fls-card${i ? '' : ' fls-first'}${i === doc.repos.length - 1 ? ' fls-last' : ''}`, still: true, html: `<div class="fls-rt"><b>${esc(x.url)}</b><small>${esc([on ? L('每天自动检查一次', 'Checked once a day') : L('不自动检查', 'Not checked'), x.at ? L(`${dayText(x.at)}查过`, `last ${dayText(x.at)}`) : '', L(`${n} 条规则来自这里`, `${n} ${n === 1 ? 'rule' : 'rules'} from here`)].filter(Boolean).join(' · '))}</small></div><button type="button" class="fls-sw" role="switch" aria-checked="${on}" aria-label="${esc(L('每天自动检查', 'Check once a day'))}" data-act="repo:${esc(x.url)}"><i></i></button>${ib(`repomenu:${x.url}`, 'more', L('更多', 'More'))}` }] })
+  const repos = doc.repos.flatMap((x, i) => { const n = doc.rules.filter((r) => r.from === x.url).length, on = x.on !== false; return [{ k: `p:${x.url}`, cls: `fls-row fls-card${i ? '' : ' fls-first'}${i === doc.repos.length - 1 ? ' fls-last' : ''}`, still: true, html: `<div class="fls-rt"><b>${esc(x.url)}</b><small>${esc([on ? L('每天自动检查一次', 'Checked once a day') : L('不自动检查', 'Not checked'), x.at ? L(`${dayText(x.at)} 查过`, `last ${dayText(x.at)}`) : '', L(`${n} 条规则来自这里`, `${n} ${n === 1 ? 'rule' : 'rules'} from here`)].filter(Boolean).join(' · '))}</small></div><button type="button" class="fls-sw" role="switch" aria-checked="${on}" aria-label="${esc(L('每天自动检查', 'Check once a day'))}" data-act="repo:${esc(x.url)}"><i></i></button>${ib(`repomenu:${x.url}`, 'more', L('更多', 'More'))}` }] })
   return [top, ...bar, ...rows, ...(repos.length ? [{ k: 'h2', cls: 'fls-h', still: true, html: `<h3>${esc(L('规则仓库', 'Rule repositories'))}</h3>` }, ...repos] : [])]
 }
 function rulesAct(k, x, el) {
   const doc = state.doc
   if (k === 'add') return addDialog(null)
   if (k === 'reload') return load()
+  if (k === 'sites') return readSites()
   if (k === 'check') return checkRepos()
-  if (k === 'repo') return edit(core.putRepo(x, { on: !(doc.repos.find((r) => r.url === x)?.on !== false) }))
+  if (k === 'repo') return edit(core.touchRepo(x, { on: !(doc.repos.find((r) => r.url === x)?.on !== false) }))
   if (k === 'repomenu') return ctx.ui.contextMenu({ anchor: el, align: 'end' }, [{ label: L('再加几条', 'Add more from here'), icon: 'plus', run: () => repoDialog(null, x) }, { separator: true }, { label: L('取消订阅', 'Unsubscribe'), icon: 'trash', danger: true, run: () => edit(core.dropRepo(x)) }])
   if (k !== 'menu') return
   const it = itemOf(x), i = doc.rules.indexOf(it), { rule } = ruleOf(it), host = rule && missing(rule), st = rule && state.status.get(x)?.s
@@ -1054,12 +1077,12 @@ function coverParts(p) {
 }
 function underParts(p) {
   const e = epOf(p.info, p.n), done = p.told || (p.info.watched || 0) >= p.n
-  return [{ k: 'under', still: true, cls: 'fls-under', html: `<div class="fls-rt"><b>${esc(p.info.title)}　${esc(epText(e?.label ?? p.n))}</b><small>${esc([e?.title, p.rule, p.road !== null && p.roads?.length > 1 ? roadText(p.roads[p.road], p.road) : ''].filter(Boolean).join(' · '))}</small></div>${p.page && p.phase !== 'error' ? ib('web', 'external-link', L('在浏览器打开', 'Open in browser')) : ''}${done ? `<small class="fls-done">${ic('check')}${esc(L('看过了', 'Watched'))}</small>` : btn('done', L('看完了', 'Watched it'), 'check')}` }]
+  return [{ k: 'under', still: true, cls: 'fls-under', html: `<div class="fls-rt"><b>${esc(nameIn(p.info))}　${esc(epText(e?.label ?? p.n))}</b><small>${esc([e?.title, p.rule, p.road !== null && p.roads?.length > 1 ? roadText(p.roads[p.road], p.road) : ''].filter(Boolean).join(' · '))}</small></div>${p.page && p.phase !== 'error' ? ib('web', 'external-link', L('在浏览器打开', 'Open in browser')) : ''}${done ? `<small class="fls-done">${ic('check')}${esc(L('看过了', 'Watched'))}</small>` : btn('done', L('看完了', 'Watched it'), 'check')}` }]
 }
 function sideParts(p) {
   const roads = p.roads || [], road = p.road ?? 0, eps = (p.info.episodes || []).filter((e) => e.aired !== false || e.n === p.n), all = eps.length ? [...eps].reverse() : (roads[road]?.eps || []).map((e, i) => ({ n: i + 1, label: e.label, title: '' }))
   const head = { k: 'head', cls: 'fls-hd', still: true, html: `<h3>${esc(L('选集', 'Episodes'))}</h3><span class="fls-sp"></span><small>${esc(p.rule || '')}</small>` }
-  const lines = roads.length > 1 ? [{ k: 'roads', cls: 'fls-roads', still: true, sig: `${roads.map(roadText)}|${road}|${L(1, 2)}`, html: '<span></span>', live: (el) => { const h = ctx.ui.mountControl(el.firstChild, { type: roads.length > 4 || roads.some((r) => (r.name || '').length > 6) ? 'select' : 'segmented', value: String(road), label: L('线路', 'Line'), options: roads.map((r, i) => ({ value: String(i), label: roadText(r, i) })), onChange: (v) => play(p.show, p.n, { road: Number(v) }) }); return () => h.dispose() } }] : []
+  const lines = roads.length > 1 ? [{ k: 'roads', cls: 'fls-roads', still: true, sig: `${roads.map(roadText)}|${road}|${L(1, 2)}`, html: '<span></span>', live: (el) => { const h = ctx.ui.mountControl(el.firstChild, { type: roads.length > 4 || roads.some((r) => (r.name || '').length > 6) ? 'select' : 'segmented', value: String(road), label: L('线路', 'Line'), options: roads.map((r, i) => ({ value: String(i), label: roadText(r, i) })), onChange: (v) => { const now = state.play; if (now) play(now.show, now.n, { road: Number(v) }) } }); return () => h.dispose() } }] : []
   const has = (e) => !roads[road] || core.findEpisode(roads[road], e.n, e.label) >= 0
   return [head, ...lines, { k: 'eps', cls: 'fls-eps', still: true, html: all.map((e) => { const on = e.n === p.n, seen = (p.info.watched || 0) >= e.n, ok = has(e); return `<button type="button" class="fls-ep${on ? ' fls-on' : ''}" data-act="ep:${e.n}"${on ? ' aria-current="true"' : ''}${ok ? '' : ` disabled title="${esc(L('这条线路没有', 'Not on this line'))}"`}><b>${esc(e.label)}</b><span>${esc(e.title || '')}</span>${seen ? ic('check', 13) : ''}</button>` }).join('') }]
 }
@@ -1076,7 +1099,7 @@ function mountPlayer(el) {
     if (!p) {
       drop()
       const last = readLs('last'), info = last && ask(last.show)
-      return panes[3].draw('idle', [{ k: 'idle', cls: 'fls-empty', html: '<div></div>', sig: `${L(1, 2)}${info?.title}${last?.n}`, live: (x) => { const h = ctx.ui.mountEmptyState(x.firstChild, { icon: 'video', title: L('还没有在放的', 'Nothing is playing'), line: L('在番剧的详情页选好片源，点播放。', 'Choose a source on a show’s page, then play it.'), ...(info && state.doc?.picks[last.show] ? { action: { label: L(`接着看《${info.title}》${epText(epOf(info, last.n)?.label ?? last.n)}`, `Continue ${info.title} ${epText(epOf(info, last.n)?.label ?? last.n)}`), run: () => play(last.show, last.n) } } : {}) }); return () => h.dispose() } }])
+      return panes[3].draw('idle', [{ k: 'idle', cls: 'fls-empty', html: '<div></div>', sig: `${L(1, 2)}${nameIn(info)}${last?.n}`, live: (x) => { const h = ctx.ui.mountEmptyState(x.firstChild, { icon: 'video', title: L('还没有在放的', 'Nothing is playing'), line: L('在番剧的详情页选好片源，点播放。', 'Choose a source on a show’s page, then play it.'), ...(info && state.doc?.picks[last.show] ? { action: { label: L(`接着看《${nameIn(info)}》${epText(epOf(info, last.n)?.label ?? last.n)}`, `Continue ${nameIn(info)} ${epText(epOf(info, last.n)?.label ?? last.n)}`), run: () => play(last.show, last.n) } } : {}) }); return () => h.dispose() } }])
     }
     const live = p.phase === 'ready' || p.phase === 'playing'
     if (!live || (key && key !== p.key)) drop()
@@ -1096,7 +1119,7 @@ function mountPlayer(el) {
     const p = state.play; if (!p) return
     ;({
       ep: () => play(p.show, Number(x), { road: p.road }), web: () => openOut(p.page), settings: openSettings, done: () => finished(p), detail: () => say('open', { show: p.show }),
-      again: async () => { if (p.err?.code === 'need-site') await allow([{ host: p.err.host, reason: L(`《${p.info.title}》要用`, `Needed for ${p.info.title}`) }], p.err.from); keepPos(); play(p.show, p.n, { road: p.road }) },
+      again: async () => { if (p.err?.code === 'need-site') await allow([{ host: p.err.host, reason: L(`《${nameIn(p.info)}》要用`, `Needed for ${nameIn(p.info)}`) }], p.err.from); keepPos(); play(p.show, p.n, { road: p.road }) },
       pass: async () => { if (await passCheck(p.err.page || p.page)) play(p.show, p.n, { road: p.road }) },
     })[k]?.()
   })
@@ -1160,6 +1183,7 @@ const keepLast = () => { const p = state.play; if (p) writeLs('last', { show: p.
 subs.add(keepLast)
 
 const offSites = ctx.sites?.subscribe(() => { readSites() })
+const daily = setInterval(() => { if (woke) checkRepos({ auto: true }) }, HOUR) // 到没到一天由 checkRepos 自己看
 const offLocale = ctx.subscribeLocale?.(() => publish())
 const boot = Promise.all([load(), readSites()]).then(publish)
 window.addEventListener('storage', (e) => { if (e.key === KEY('rev')) load() }, { signal: off.signal })
@@ -1167,7 +1191,7 @@ window.addEventListener('pagehide', keepPos, { signal: off.signal })
 queueMicrotask(paintPanel)
 
 return () => {
-  keepPos(); job?.stop.abort(); for (const r of state.runs.values()) r.stop.abort()
+  clearInterval(daily); keepPos(); job?.stop.abort(); for (const r of state.runs.values()) r.stop.abort()
   off.abort(); offSites?.(); offLocale?.(); subs.clear(); for (const d of [...dialogs]) d.close()
   panelPane.dispose(); say('refresh') // 我不在了，分集里的播放键该收起来
 }

@@ -92,6 +92,9 @@ T('记录：更新规则不动顺序和开关；排序；删规则、退订仓�
   const raw = (name, version = '1') => ({ ...RULE, name, version }); let d = core.putRules([{ raw: raw('a') }, { raw: raw('b'), from: 'https://r.example/' }, { raw: raw('c') }], 1)(core.blank())
   d = core.editRule('b', { on: false })(d); d = core.putRules([{ raw: raw('b', '2') }], 2)(d); A.deepEqual(d.rules.map((x) => [core.nameOf(x), x.raw.version, x.on, x.from]), [['a', '1', true, undefined], ['b', '2', false, 'https://r.example/'], ['c', '1', true, undefined]])
   A.deepEqual(core.moveRule('c', 0)(d).rules.map(core.nameOf), ['c', 'a', 'b']); A.equal(core.moveRule('c', 3)(d), null); A.equal(core.dropRule('zz')(d), null)
+  const G = core.rule({ ...RULE, antiCrawlerConfig: { enabled: true, captchaDetectType: 2, captchaDetectValue: 'verify-me' } }); A.throws(() => core.readShow(G, parse('<p>verify-me</p>'), BASE, {}, '<p>verify-me</p>'), { code: 'check' }); A.throws(() => core.readShow(G, parse('<p></p>'), BASE, {}, '<p></p>'), { code: 'stale' })
+  const R = 'https://r.example/'; A.equal(core.renewRules(R, [{ raw: raw('b', '3'), from: R }], 3)(d).rules[1].raw.version, '3'); A.equal(core.renewRules(R, [{ raw: raw('gone', '3'), from: R }, { raw: raw('a', '9'), from: R }], 3)(d), null); A.equal(core.touchRepo('https://gone.example/', { at: 1 })(d), null)
+  A.throws(() => core.rule({ ...RULE, baseURL: 'https://shows.example:8443/' }), { code: 'bad-url' })
   d = core.putRepo('https://r.example/', { at: 5 })(d); d = core.dropRepo('https://r.example/')(d); A.deepEqual([d.repos.length, d.rules.length, d.rules[1].from], [0, 3, undefined])
 })
 T('播放位置：每集一份，看完清掉，只留最近的；到结尾附近算看完', () => {
