@@ -98,7 +98,47 @@ async function main() {
     await rowOf('青禾放映').getByRole('button', { name: '用这个' }).click(); await must('选好了', () => panel.getByRole('button', { name: '播放第 1 集' }).count()); check('每一集后面多了播放键，没播的没有', (await main.locator('.ffl-ep [data-act^="play:"]').count()) === 11); check('选好的记下来了', disk().picks[101].rule === '青禾放映'); await shot('07-chosen'); await fits('选好片源')
     await act(panel, 'play:1'); q = await question(); check('第一次播放问视频网址，写明是哪个网站的', q.text.includes(h('cdn')) && q.text.includes(h('shows')) && q.text.includes('晨雾邮局'), q.text); await sleep(300); await shootQuestion(app, path.join(RAW, '08-allow-video.png')); await shot('08-asking'); await press('input[name=follow]', 'button[value=yes]')
     const v = await plays(1.5); check('放出来了，有画面', v.w === 640, v); check('右边有选集和线路，最新的在上面', (await player.locator('.fls-ep').first().innerText()).startsWith('11') && (await player.locator('.fls-roads').count()) === 1); check('当前这集标出来', /雾里的第一封信/.test(await player.locator('.fls-on').innerText())); await shot('09-player'); await fits('播放页')
-    check('没看完不记进度', !fs.existsSync(path.join(home, 'plugins-data/filifili.json'))); await seek(21.5); check('放到结尾附近，Filifili 自己记上第 1 集', await until(() => disk('filifili').shows[101]?.p === 1, 15000)); check('播放页也打上勾', await until(() => player.getByText('看过了').count())); await shot('10-watched')
+    const notes = win.locator('.ffl-notes'), capture = player.locator('[data-act=shot]')
+    const allNotes = () => disk('filifili').notes, pause = () => player.locator('video').evaluate((v) => v.pause())
+    await must('画面就绪可以截图', () => capture.isEnabled())
+    await capture.evaluate((el) => { el.click(); el.click() })
+    await must('截图笔记右栏', () => notes.locator('.ffl-shot').count())
+    await must('存好后按钮可再用', () => capture.isEnabled())
+    check('连点只截一张，不暂停', allNotes().length === 1 && !(await video()).paused)
+    await pause()
+    const first = allNotes()[0], saved = () => allNotes().find((x) => x.id === first.id)
+    const row = notes.locator(`[data-note="${first.id}"]`), img = row.locator('.ffl-shot img'), shotText = '第一封信的画面'
+    const rendered = () => img.evaluate((el, p) => {
+      const box = el.getBoundingClientRect(), width = el.closest('.ffl-note').getBoundingClientRect().width
+      return el.naturalWidth === p.w && el.naturalHeight === p.h && p.w > 0 && box.width > 0 && Math.abs(box.width - width) < 2 && Math.abs(box.height - width * p.h / p.w) < 2
+    }, first.p)
+    check('右栏跟着截图所在的番', first.show === 101 && first.ep === 1 && (await notes.locator('h3').innerText()) === '晨雾邮局')
+    await must('截图解码、尺寸、比例和栏宽', rendered)
+    await row.locator('.ffl-shot').focus(); await win.keyboard.press('Enter')
+    const large = win.locator('img').filter({ visible: true }).and(win.getByAltText(await img.getAttribute('alt')))
+    await must('按回车放大截图', async () => (await large.count()) === 2 && await large.evaluateAll((xs) => xs.every((x) => x.naturalWidth > 0)))
+    await sleep(300); await shot('09-shot-large')
+    check('截图按钮有图标', await capture.locator('svg').count() === 1)
+    await win.keyboard.press('Escape'); await must('退出放大', async () => (await large.count()) === 1)
+    await row.getByRole('button', { name: '写点什么', exact: true }).click()
+    const field = row.locator('[data-in=etext]')
+    await field.fill(shotText); await field.evaluate((el) => el.setSelectionRange(2, 2))
+    await capture.click(); await must('可以再次截图', () => allNotes().length === 2)
+    await must('截图不打断编辑', async () => (await field.inputValue()) === shotText && await field.evaluate((el) => el === document.activeElement && el.selectionStart === 2))
+    await row.getByRole('button', { name: '存下', exact: true }).click(); await must('截图文字存好', () => saved()?.x === shotText)
+    const t = first.t.split(':').reduce((n, x) => n * 60 + Number(x), 0)
+    await seek(14); await must('先暂停在别处', async () => { const v = await video(); return v.paused && Math.abs(v.t - t) > 5 && Math.abs(v.t - 14) < 0.3 })
+    const requests = site.hits('shows').length
+    await row.locator('.ffl-note-time').click()
+    await must('时间确实跳回截图处', async () => Math.abs((await video()).t - t) < 0.3)
+    check('同一集不再找片源', await player.locator('[data-act="ep:1"].fls-on').count() === 1 && site.hits('shows').length === requests)
+    await row.locator('[data-act^="nmenu:"]').click(); await menu('删除')
+    await must('原笔记已删除', async () => !saved() && !(await row.count()))
+    await win.getByRole('button', { name: '撤销', exact: true }).last().click()
+    const restored = async () => saved()?.x === shotText && saved().t === first.t && (await row.innerText()).includes(shotText) && await rendered()
+    await must('撤销找回原图和文字', restored); await shot('09-shot-notes')
+    await player.locator('video').evaluate((v) => v.play()); await plays(t + 5)
+    check('没看完不记进度', !disk('filifili').shows[101]?.p); await seek(21.5); check('放到结尾附近，Filifili 自己记上第 1 集', await until(() => disk('filifili').shows[101]?.p === 1, 15000)); check('播放页也打上勾', await until(() => player.getByText('看过了').count())); await shot('10-watched')
     await win.getByRole('button', { name: '撤销' }).last().click(); check('能撤销', await until(() => !disk('filifili').shows[101]?.p)); await act(player, 'ep:2'); await plays(1); await seek(2); await plays(2.5); await player.locator('.fls-video').getByRole('button', { name: '下一集' }).click().catch(async () => { await player.getByRole('button', { name: '下一集' }).click() }); check('播放器上的下一集', await until(() => player.locator('.fls-on').innerText().then((t) => t.startsWith('3'))))
 
     // ── 换线路、接着放、只进不退 ──
@@ -127,7 +167,24 @@ async function main() {
     const theme = (t) => win.evaluate((t) => { const x = document.documentElement; x.dataset.mode = t; x.classList.toggle('dark', t === 'dark') }, t)
     await theme('dark'); await shot('17-rules-dark'); await go(); await left('晨雾邮局').click(); await shot('18-detail-dark'); await theme('light')
     await main.locator('[data-act=menu]').click(); await menu('观看笔记'); await must('右栏', () => win.locator('.ffl-notes').count()); await sleep(700); await shot('19-notes-open'); await fits('右栏开着的详情页')
+    const compare = async (lang) => {
+      await must('同一张截图和文字', restored)
+      await row.scrollIntoViewIfNeeded()
+      for (const mode of ['light', 'dark']) { await theme(mode); await shot(`notes-${lang}-${mode}`) }
+      await theme('light')
+    }
+    await compare('zh')
+    const folder = path.join(vault, 'Plugins', 'filifili'), md = path.join(folder, '晨雾邮局.md')
+    await act(notes, 'tonote')
+    await must('智库笔记引用同一张截图', () => {
+      const rel = `晨雾邮局%20截图/${first.id}.jpg`
+      return fs.readFileSync(md, 'utf8').includes(`![](${rel})\n\n**${first.t}** ${shotText}`) && fs.statSync(path.join(folder, decodeURIComponent(rel))).size > 0
+    })
+    await must('打开的正文里图片已解码', () => win.evaluate((id) => [...document.images].some((im) => !im.closest('.ffl') && im.getBoundingClientRect().width > 0 && im.naturalWidth > 0 && (im.src.includes(id) || im.closest('[contenteditable=true]')?.innerText.includes('第一封信的画面'))), first.id))
+    await shot('09-shot-vault')
     await win.evaluate(() => localStorage.setItem('tangu_locale', 'en')); await win.reload(); await win.waitForSelector('.rb-space'); await go(); await win.locator('.t2sw').filter({ visible: true }).getByText('朝霧郵便局', { exact: true }).first().click(); await must('英文的片源', () => panel.getByText('Sources').count()); check('重启后选好的片源还在', await until(() => panel.getByText('青禾放映').count())); check('英文界面没有中文文案', !/[\u4e00-\u9fff]/.test((await panel.innerText()).replaceAll('青禾放映', '')), await panel.innerText()); await shot('20-en-detail')
+    await act(main, 'menu'); await menu('Watch notes')
+    await must('重启后找回同一条截图笔记', restored); await compare('en')
     await panel.locator('[data-act^="play:"]').click(); await question(); await sleep(300); await shootQuestion(app, path.join(RAW, '21-allow-en.png')); await press('button[value=yes]'); await plays(1, 30000); await shot('22-en-player'); await fits('右栏开着的播放页')
 
     // ── 记录坏了 ──
