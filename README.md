@@ -1,0 +1,67 @@
+# 片源
+
+[Filifili](../forsion-plugin-filifili) 的拓展。按你自己添加的规则，到你允许的网站搜一部番，选好片源后在 Forsion 里播放，看完自动记进度。
+
+**它不带任何规则，不推荐网站，也不预填网址。** 规则指向别人的网站，上面的视频可能没有授权，能不能看由你自己判断。
+
+## 怎么用
+
+要先装 Filifili 0.2.0 以上，和带有网站许可、视频播放接口的 Forsion 桌面版。只在桌面版能用。
+
+1. 打开 Filifili 里的一部番，中间多一块「片源」，点「添加规则」。
+2. 粘贴规则内容，或从文件导入，或填一个规则仓库的网址再挑要用的。认 [KazumiRules](https://github.com/Predidit/KazumiRules) 那种格式，级别到 10。
+3. 点「下一步」，Forsion 弹出一个窗口，列出这些规则要访问的网站。勾上愿意给的，点允许。
+4. 每个网站一行搜索结果。名字一样的直接点「用这个」，有好几个的点「看结果」挑。选好会记住。
+5. 点「播放第 N 集」，或分集里每一行后面的播放键。视频常放在另一个网址，第一次播放时会再问一次；勾上「以后换了视频地址，也直接允许」，这个网站以后就不再问。
+6. 播放页右边选集、换线路。放到 92% 或放完，就告诉 Filifili 记成看过，可以撤销。没放完的下次接着上次的位置放。
+
+播不了时，播放页会写明原因，并给「在浏览器打开」。
+
+**片源规则页**：从「片源」右上角的齿轮进去。顺序就是搜索的顺序，每条能停用、上移下移、删除。规则仓库每天自动检查一次更新，可以关掉。规则更新后换了网站，要重新允许才会访问。
+
+**收回许可**：设置 → 插件 → 片源，每个网站后面有「收回」，当场生效，正在放的也会断。
+
+## 做不到的
+
+- 有加密保护（DRM）的视频、要登录才能看的视频。
+- 网站的人工验证要你自己在弹出的窗口里做，拓展不代做。验证的结果只在这次运行里有效。
+- 规则里的「去广告」不起作用，视频里夹的广告会照放。
+- 不下载，没有弹幕，手机上不能用。
+
+## 数据
+
+规则、选好的片源和播放位置都在这台电脑的 `plugins-data/filifili-sources.json`，不同步。网站许可由 Forsion 另外保存，卸载拓展时清掉。
+
+读不出来时停下来提示，不当成空的，也不写回去。每次改动都先重新读一遍，再在上面改。
+
+拓展不写 Filifili 的记录。看完一集只发一个事件，由 Filifili 自己记。事件的约定写在 Filifili 说明的「给拓展的约定」。
+
+## 联网
+
+只访问你允许过的网站，都经 Forsion 的主进程发出，带的是网站自己需要的来源网址，不带你的账号。规则里写的程序不会执行，选择器算太久会停下。
+
+## English
+
+An add-on for Filifili. It uses rules you add yourself to search websites you allow, plays the source you choose inside Forsion, and records what you finished. **It comes with no rules, recommends no websites and fills in no addresses.** Rules point to websites run by others whose videos may not be authorized. Decide for yourself whether to watch.
+
+- Needs Filifili 0.2.0 or later and a Forsion desktop version with website permissions and video playback for plugins.
+- Open a show in Filifili and choose **Add rules**. Paste rules, import a file, or enter a repository's address. The KazumiRules format works up to level 10.
+- Forsion asks which websites to allow. Take one back in Settings → Plugins → Sources; it applies at once.
+- Choose a source and play. Video is often at another address, so you are asked once more the first time.
+- An episode counts as watched at 92% or at the end, and you can undo it. Unfinished episodes resume where you stopped.
+- It can't play DRM-protected video or video behind a sign-in. You complete a website's own check yourself. No ad removal, downloads or danmaku, and no phone support.
+- Rules, chosen sources and positions stay on this computer.
+
+## 开发
+
+`main.js` 直接运行，不用构建：前半是纯函数，`/* @@HOST */` 之后接宿主。
+
+```bash
+node check.mjs                                            # 规则引擎和数据，几秒
+GENESIS_DESKTOP=<desktop 检出> node test/xpath-browser.mjs  # 选择器和浏览器自己的逐条比
+sh install.sh dev                                         # 装进 ~/.forsion-dev
+```
+
+`test/ui.cjs` 在隔离的 Forsion 里对着本机的假网站从加规则走到看完，用法写在文件开头。
+
+规则引擎是照规则文件的字段自己写的，没有用 Kazumi 的代码。许可证：Apache-2.0。

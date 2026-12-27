@@ -1,0 +1,13 @@
+{
+  "id": "filifili-sources",
+  "name": "片源",
+  "nameEn": "Sources",
+  "version": "0.1.0",
+  "apiVersion": 2,
+  "minAppVersion": "2.15.16",
+  "main": "main.js",
+  "extends": { "id": "filifili", "minVersion": "0.2.0" },
+  "userSites": true,
+  "description": "Filifili 的拓展。按你自己添加的规则，到你允许的网站搜这部番，选好片源后在 Forsion 里播放，看完自动记进度。不带规则，也不推荐网站。",
+  "descriptionEn": "An add-on for Filifili. Uses rules you add yourself to search websites you allow, plays the source you choose inside Forsion and records what you finished. It comes with no rules and recommends no websites."
+}
