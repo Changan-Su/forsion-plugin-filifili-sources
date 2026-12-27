@@ -1,5 +1,10 @@
 # 更新日志
 
+## 0.3.0 — 2026-12-27
+
+- 从播放页和规则页可以返回番剧。在片源规则页点「测试」或「全部测试」，查看第几步失败，也能复制结果给别人排查。
+- Return to the show from the player or rules view. In **Source rules**, choose **Test** or **Test all** to see which step failed and copy the results to share.
+
 ## 0.2.0 — 2026-12-27
 
 - 在播放页点「截图记一笔」，把当前画面存进观看笔记。点笔记里的时间，跳到对应集数和时间点。
