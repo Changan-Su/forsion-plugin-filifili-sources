@@ -32,8 +32,10 @@ const patch = () => {
 
 async function main() {
   const site = await startVideoSite({ seconds: 24 }), { at } = site, h = (n) => `${n}.sites.test`
-  const web = (name, sub, more = {}) => ({ api: '5', type: 'anime', name, version: '1.3', baseURL: `${at(sub)}/`, searchURL: `${at(sub)}/search?wd=@keyword`, searchList: "//ul[@class='list']/li", searchName: '//h3/a', searchResult: '//h3/a', chapterRoads: "//div[@class='road']/ul", chapterResult: '//li/a', ...more })
+  const web = (name, sub, more = {}) => ({ api: '5', type: 'anime', name, version: '1.3', baseURL: `${at(sub)}/plain`, searchURL: `${at(sub)}/search?wd=@keyword`, searchList: "//ul[@class='list']/li", searchName: '//h3/a', searchResult: '//h3/a', chapterRoads: "//div[@class='road']/ul", chapterResult: '//li/a', ...more })
   const RULES = [web('青禾放映', 'shows'), web('云帆剧场', 'api', { api: '8', version: '2.0', searchMode: 'api', chapterMode: 'api', searchApiConfig: { request: { method: 'GET', url: `${at('api')}/api/search`, query: { q: '@keyword' } }, listPath: '$.list[*]', namePath: '$.vod_name', sourcePath: '$.vod_id' }, chapterApiConfig: { request: { method: 'GET', url: `${at('api')}/api/show/@source` }, format: 'delimited', roadNamesPath: '$.list[0].vod_play_from', roadEpisodesPath: '$.list[0].vod_play_url' } }), web('白塔影库', 'guard', { version: '1.1' }), web('小溪', 'old', { version: '0.9' })]
+  // /plain 能打开但不加载视频。接口规则的播放页指向它，选集仍由假网站提供。
+  RULES[1].chapterApiConfig.episodePage = { url: `${at('api')}/plain` }
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'filifili-sources-')), userData = path.join(home, 'user-data'), vault = path.join(home, 'vault'), dataFile = path.join(home, 'plugins-data/filifili-sources.json')
   const disk = (id = 'filifili-sources') => JSON.parse(fs.readFileSync(path.join(home, 'plugins-data', `${id}.json`), 'utf8'))
   let app, stub, win
@@ -87,12 +89,12 @@ async function main() {
     await must('四行都有结论', async () => (await panel.locator('.fls-spin').count()) === 0 && (await panel.locator('.fls-row').count()) === 4 && /网站要先验证/.test(await panel.innerText()))
     const text = await panel.innerText(); check('一模一样的直接能用，写明线路和集数', /青禾放映\s*《晨雾邮局》 · 2 条线路 · 更新到第 12 集/.test(text), text); check('接口规则也搜到', /云帆剧场\s*《晨雾邮局》 · 2 条线路/.test(text), text)
     check('要验证的说要验证', /白塔影库\s*网站要先验证/.test(text), text); check('没允许的网站不访问，说清楚', new RegExp(`小溪\\s*你没有允许访问 ${h('old')}`).test(text) && !site.hits('old').length, text); await shot('05-results'); await fits('搜索结果')
-    await rowOf('白塔影库').getByRole('button').click(); const cw = await must('验证窗口', async () => { for (const w of app.windows()) if (await w.locator('#human').count().catch(() => 0)) return w }); await cw.locator('#human').click(); await must('网站放行', () => cw.locator('.list').count()); await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find((w) => w.getTitle().includes('guard.sites.test')).close())
+    await rowOf('白塔影库').getByRole('button', { name: '去验证' }).click(); const cw = await must('验证窗口', async () => { for (const w of app.windows()) if (await w.locator('#human').count().catch(() => 0)) return w }); await cw.locator('#human').click(); await must('网站放行', () => cw.locator('.list').count()); await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find((w) => w.getTitle().includes('guard.sites.test')).close())
     check('自己做完验证后接着搜到了', await until(() => rowOf('白塔影库').getByText('《晨雾邮局》').count()), await panel.innerText())
     await rowOf('小溪').getByRole('button', { name: '去设置里改' }).click(); const sp = await must('设置窗停在片源的详情', async () => { for (const w of app.windows()) if (await w.locator('[data-plugin-sites]').count().catch(() => 0)) return w }, 20000); sp.setDefaultTimeout(9000); const grant = (x) => sp.locator(`[data-plugin-site="${h(x)}"]`)
     check('设置里列出答过的网站', (await sp.locator('[data-plugin-site]').count()) === 4 && (await grant('old').getAttribute('data-state')) === 'refused'); await sleep(400); await sp.screenshot({ path: path.join(RAW, '12-settings.png') })
     await grant('old').getByRole('button').click(); await must('那一行没了', async () => !(await grant('old').count())); await rowOf('小溪').getByRole('button', { name: '再试一次' }).or(rowOf('小溪').getByRole('button')).first().click(); check('改成下次再问之后能重新问', !!(await until(() => siteQuestion(app)))); await press('button[value=yes]')
-    check('过时的规则说对不上，不说没搜到', await until(() => rowOf('小溪').getByText('规则对不上').count()), await rowOf('小溪').innerText()); await rowOf('小溪').getByRole('button').click(); await must('怎么办', () => win.getByText('「小溪」现在用不了').count()); await shot('06-stale'); await button('先停用'); check('停用后不再出现', await until(async () => !(await rowOf('小溪').count())))
+    check('过时的规则说对不上，不说没搜到', await until(() => rowOf('小溪').getByText('规则对不上').count()), await rowOf('小溪').innerText()); await rowOf('小溪').getByRole('button', { name: '看看怎么办' }).click(); await must('怎么办', () => win.getByText('「小溪」现在用不了').count()); await shot('06-stale'); await button('先停用'); check('停用后不再出现', await until(async () => !(await rowOf('小溪').count())))
 
     // ── 选片源、播放 ──
     await rowOf('青禾放映').getByRole('button', { name: '用这个' }).click(); await must('选好了', () => panel.getByRole('button', { name: '播放第 1 集' }).count()); check('每一集后面多了播放键，没播的没有', (await main.locator('.ffl-ep [data-act^="play:"]').count()) === 11); check('选好的记下来了', disk().picks[101].rule === '青禾放映'); await shot('07-chosen'); await fits('选好片源')
@@ -145,11 +147,48 @@ async function main() {
     await plays(1); await player.locator('.fls-roads').getByText('线路 2').click(); await must('换到 HLS', () => site.hits('seg').length); await plays(1); check('换线路后接着放同一集', (await player.locator('.fls-on').innerText()).startsWith('3') && site.hits('seg').length > 0)
     await seek(9); await plays(9.5); await win.evaluate(() => document.querySelector('.fls-play video').pause()); check('暂停时记下位置', await until(() => (disk().pos['101:3']?.[0] ?? 0) >= 9), disk().pos)
     await act(player, 'ep:4'); await plays(1); await act(player, 'ep:3'); const back = await plays(9); check('回来接着上次的位置放', back.t >= 9 && back.t < 16, back); check('线路也记住了', disk().picks[101].road === 1)
+    await seek(13); const leaving = await plays(13.4)
+    await act(player, 'return')
+    await must('没看完时返回番剧页并记住当前位置', async () => await main.locator('h2').isVisible() && !await player.isVisible() && Math.abs((disk().pos['101:3']?.[0] || 0) - leaving.t) < 2)
+    const savedAt = disk().pos['101:3'][0]
+    await act(main, 'play:3')
+    const resumed = await plays(0.5)
+    check('返回后再播放从上次位置开始', Math.abs(resumed.t - savedAt) < 2, { savedAt, resumed })
     await act(player, 'done'); check('按「看完了」记到第 3 集', await until(() => disk('filifili').shows[101]?.p === 3)); await act(player, 'ep:1'); await plays(1); await seek(21.5); await must('第 1 集又看完', () => player.getByText('看过了').count()); await sleep(600); check('重看前面的不会倒退', disk('filifili').shows[101].p === 3)
+
+    // ── 从播放页返回，再从规则页试播。测试不碰两边的播放记录。 ──
+    await act(player, 'return')
+    await must('回到晨雾邮局', async () => await main.locator('h2').isVisible() && (await main.locator('h2').innerText()) === '晨雾邮局' && !await player.isVisible())
+    check('从播放页回来仍能回到时间表', (await main.locator('[data-act=back]').innerText()) === '时间表')
+    await act(main, 'back'); await main.locator('.ffl-head').waitFor()
+    await left('晨雾邮局').click(); await act(panel, 'rules')
+    await rules.locator('[data-act=testAll]').waitFor()
+    const records = () => JSON.stringify([disk().picks, disk().pos, disk('filifili').shows])
+    const initial = records()
+    const steps = dlg.locator('.fls-step')
+    await act(rules, 'test:青禾放映')
+    check('用刚才的番名测试', (await dlg.locator('input').inputValue()) === '晨雾邮局' && (await dlg.innerText()).includes('测的是《晨雾邮局》'))
+    await must('五步全过', async () => (await steps.evaluateAll((xs) => xs.filter((x) => x.dataset.state === 'pass').length)) === 5, 55000)
+    await shot('test-passed'); await button('关闭')
+    await must('能播和时间留在规则行', () => rules.locator('.fls-row', { hasText: '青禾放映' }).getByText(/能播 · 今天/).count())
+    await act(rules, 'test:云帆剧场')
+    await must('第 4 步失败，没试第 5 步', async () => (await steps.evaluateAll((xs) => xs.map((x) => x.dataset.state).join(','))) === 'pass,pass,pass,fail,skip', 55000)
+    check('写明失败的步骤和原因', /第 4 步失败/.test(await dlg.innerText()) && /没找到|很久没有结果/.test(await dlg.innerText()))
+    await shot('test-failed'); await button('关闭')
+    await must('失败步骤和时间留在规则行', () => rules.locator('.fls-row', { hasText: '云帆剧场' }).getByText(/第 4 步失败 · 今天/).count())
+    await act(rules, 'testAll')
+    await dlg.locator('[data-state=running]').first().waitFor()
+    await act(dlg, 'stop')
+    await must('全部测试停止后没有正在运行的步骤', async () => (await dlg.innerText()).includes('已停止') && !(await dlg.locator('[data-state=running], video').count()))
+    check('只测启用的规则', (await steps.count()) === 15 && !(await dlg.innerText()).includes('小溪'))
+    await button('关闭')
+    check('测试不改播放记录和片源', records() === initial)
+    await act(rules, 'return'); await must('规则页返回原来的番', async () => await panel.isVisible() && !await rules.isVisible() && (await main.locator('h2').innerText()) === '晨雾邮局')
+    await act(main, 'play:1'); await plays(1)
 
     // ── 收回许可、地址过期、断网 ──
     const says = async (re, ms = 30000) => until(async () => re.test(await player.locator('.fls-cover').innerText()), ms), err = () => player.locator('.fls-cover').innerText().catch(() => '')
-    await act(player, 'ep:5'); await plays(1); await grant('cdn').getByRole('button').click(); await must('收回了', async () => (await grant('cdn').getAttribute('data-state')) === 'refused'); check('收回许可，正在放的当场断，写明原因', await says(/没有允许从 cdn\.sites\.test 取视频/), await err()); check('给在浏览器打开', (await player.locator('.fls-cover [data-act=web]').count()) === 1); await shot('13-taken-back')
+    await act(player, 'ep:5'); await plays(1); await grant('cdn').getByRole('button').click(); await must('收回了', async () => (await grant('cdn').getAttribute('data-state')) === 'refused'); check('收回许可，正在放的当场断，写明原因', await says(/没有允许从 cdn\.sites\.test 取视频/), await err()); check('给在浏览器打开', (await player.locator('.fls-cover [data-act=web]').count()) === 1); check('播不了时能测试这个网站', await player.locator('.fls-cover [data-act^="test:"]').isVisible()); await shot('13-taken-back')
     await grant('cdn').getByRole('button').click(); await must('那一行没了', async () => !(await grant('cdn').count())); await act(player.locator('.fls-cover'), 'again'); await question(); await press('input[name=follow]', 'button[value=yes]'); check('重新允许后接着放', !!(await until(async () => (await video())?.t > 0.5, 25000)))
     site.state.ttlMs = 2500; await act(player, 'ep:6'); await plays(0.3); await sleep(2600); site.state.ttlMs = 60000; await seek(15); check('地址过期后自己重新找，接着放', !!(await until(async () => { const x = await video(); return x && !x.paused && x.t > 14.5 }, 40000)), await err())
     site.state.down = true; await act(player, 'ep:7'); check('网站连不上时说清楚', await says(/连不上|没有结果|没找到|断了/), await err()); await shot('14-offline'); site.state.down = false; await act(player.locator('.fls-cover'), 'again'); check('连上后再试一次就好', !!(await until(async () => (await video())?.t > 0.5, 30000)), await err())

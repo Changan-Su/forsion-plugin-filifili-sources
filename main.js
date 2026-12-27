@@ -12,7 +12,7 @@
  *  - 不写 Filifili 的数据。和它之间只有几个窗口事件，见 README「和 Filifili 怎么说话」。
  *  - 不绕过网站的验证，不处理加密视频，不下载。
  */
-const APP = { id: 'filifili-sources', base: 'filifili' }
+const APP = { id: 'filifili-sources', base: 'filifili', version: '0.3.0' }
 
 const core = (() => {
   const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v)
@@ -431,7 +431,7 @@ const state = {
   doc: null, ready: false, blocked: null,
   sites: new Map(), sitesErr: false, // 主机名 → 'allowed' | 'refused'
   runs: new Map(), // 番 → { at, word, rows: Map(规则名 → 结果) }
-  status: new Map(Object.entries(core.isObj(readLs('status')) ? readLs('status') : {})), // 规则名 → 最近一次搜的结论
+  status: new Map(Object.entries(core.isObj(readLs('status')) ? readLs('status') : {})), // 规则名 → 上次搜索和连接测试
   updates: new Map(), checking: false, // 规则名 → 仓库里更新的那条
   play: null,
 }
@@ -459,7 +459,17 @@ async function read() {
   try { raw = await ctx.loadData() } catch (e) { if (e?.code === 'plugin-data-unreadable') { broken = true; throw core.fail('unreadable') } throw core.fail('read-failed') }
   return core.parse(raw)
 }
-const adopt = (doc) => { state.doc = doc; state.ready = true; state.blocked = broken ? 'restart' : null; publish() }
+const adopt = (doc) => {
+  state.doc = doc; state.ready = true; state.blocked = broken ? 'restart' : null
+  // 只在读到完整规则后清理，避免读失败时误删所有结论。
+  const rules = new Map(doc.rules.map((it) => [core.nameOf(it), it]))
+  const before = state.status.size
+  for (const [name, status] of state.status) {
+    if (!rules.has(name) || status?.identity !== ruleIdentity(rules.get(name))) state.status.delete(name)
+  }
+  if (before !== state.status.size) writeLs('status', Object.fromEntries(state.status))
+  publish()
+}
 const block = (e) => { state.ready = true; state.blocked = e.code || 'read-failed'; publish() }
 const load = () => locked(async () => { try { adopt(await read()) } catch (e) { block(e) } })
 /** 改用户内容的唯一入口。op 收到刚读出来的那份，返回改好的，或 null = 不用写。 */
@@ -486,7 +496,11 @@ const errText = (e) => ({
   'not-index': () => L('这个网址里没有规则。', 'There are no rules at this address.'),
   offline: () => L('连不上这个网站。', "Can't reach this website."),
   http: () => L(`网站回了 ${e.status}。`, `The website answered ${e.status}.`),
-  check: () => L('网站要先验证，验证后才能搜。', 'The website wants a check first.'),
+  check: () => L('网站要先验证。', 'The website needs verification.'),
+  'not-found': () => L('网站里没找到这部番。换个番名再测。', 'Show not found here. Try a different title.'),
+  'video-denied': () => L(`没有允许从 ${e.host} 取视频。`, `Loading video from ${e.host} was not allowed.`),
+  sites_busy: () => L('验证或找视频的窗口正忙。', 'Forsion is busy verifying a site or finding a video.'),
+  'play-timeout': () => L('等了 20 秒，视频还没开始播放。', 'The video did not start within 20 seconds.'),
   stale: () => L('规则对不上网站现在的页面。', "The rule doesn't match the website any more."),
   'rule-slow': () => L('这条规则算得太久，停下了。', 'This rule took too long and was stopped.'),
   'need-site': () => L(`还没有允许访问 ${e.host}。`, `${e.host} has not been allowed.`),
@@ -544,23 +558,27 @@ function decode(res) {
 }
 /** 正常的搜索页和选集页远小于这个。更大的不解析，免得卡住界面。 */
 const PAGE_MAX = 4e6
-async function get(req, signal) {
+async function get(req, signal, report, reachabilityOnly = false) {
   if (signal?.aborted || off.signal.aborted) throw core.fail('stopped')
   const headers = { ...req.headers }, host = core.hostOf(req.url)
   if (!headers['user-agent'] || checked.has(host)) headers['user-agent'] = navigator.userAgent
+  report?.()
   let res
   try { res = await ctx.net.request(req.url, { method: req.method, headers, ...(req.body === undefined ? {} : { body: req.body }), timeoutMs: 20_000 }) } catch (e) {
-    if (e.code === 'net_domain_not_declared') throw core.fail('need-site', { host: e.host || host })
-    throw core.fail(e.code === 'net_timeout' ? 'timeout' : 'offline')
+    if (signal?.aborted || off.signal.aborted) throw core.fail('stopped')
+    if (e.code === 'net_domain_not_declared') throw core.fail('need-site', { host: e.host || host, hostCode: e.code })
+    throw core.fail(e.code === 'net_timeout' ? 'timeout' : 'offline', { hostCode: e.code, status: e.status })
   }
   if (signal?.aborted || off.signal.aborted) throw core.fail('stopped')
+  report?.(res)
+  if (reachabilityOnly) return res
   if (res.bytes.length > PAGE_MAX) throw core.fail('stale')
   if ([401, 403, 429, 503].includes(res.status)) throw core.fail('check', { page: res.url, status: res.status })
   if (res.status >= 400) throw core.fail('http', { status: res.status })
   return res
 }
-async function page(req, json, signal) {
-  const res = await get(req, signal), text = decode(res)
+async function page(req, json, signal, report) {
+  const res = await get(req, signal, report), text = decode(res)
   if (json) { try { return { doc: JSON.parse(text), url: res.url, html: '' } } catch { throw core.fail('stale') } }
   return { doc: new DOMParser().parseFromString(text, 'text/html'), url: res.url, html: text } // 这样得到的文档不跑脚本，也不取图
 }
@@ -574,15 +592,35 @@ async function through(fn, reason) {
 // ── 搜 ─────────────────────────────────────────────────────────────────────
 let roadRevision = 0
 const chapters = new Map() // 规则名 + 网址 → { at, roads }
-async function roadsOf(rule, hit, { fresh, signal } = {}) {
+async function roadsOf(rule, hit, { fresh, signal, report, cache = true } = {}) {
   const k = `${rule.name}\n${rule.version}\n${hit.url}`, had = chapters.get(k)
-  if (had && !fresh && Date.now() - had.at < 20 * 60e3) return had.roads
-  const p = await page(core.showRequest(rule, hit), rule.api.chapters, signal), roads = core.readShow(rule, p.doc, p.url, hit, p.html)
+  if (cache && had && !fresh && Date.now() - had.at < 20 * 60e3) return had.roads
+  const p = await page(core.showRequest(rule, hit), rule.api.chapters, signal, report), roads = core.readShow(rule, p.doc, p.url, hit, p.html)
+  if (signal?.aborted) throw core.fail('stopped')
+  if (!cache) return roads
   chapters.set(k, { at: Date.now(), roads }); roadRevision++
   if (chapters.size > 200) chapters.delete(chapters.keys().next().value)
   return roads
 }
-function note(name, code) { state.status.set(name, { s: code, at: Date.now() }); writeLs('status', Object.fromEntries([...state.status].filter(([n]) => itemOf(n)))) }
+const ruleIdentity = (it) => JSON.stringify([it.raw.version, it.raw.baseURL, it.at])
+function saveStatus(name, patch, item = itemOf(name)) {
+  const current = itemOf(name)
+  if (!current || !item || ruleIdentity(current) !== ruleIdentity(item)) return
+  state.status.set(name, { ...state.status.get(name), identity: ruleIdentity(item), ...patch })
+  writeLs('status', Object.fromEntries(state.status))
+}
+function note(name, code, item) { saveStatus(name, { s: code, at: Date.now() }, item) }
+async function lookup(rule, titles, word, signal, row, report, minScore = 1) {
+  for (const key of word ? [word] : core.keywords(titles)) {
+    const req = core.searchRequest(rule, key)
+    row.page = req.method === 'GET' && !rule.api.search ? req.url : rule.base
+    const p = await through(() => page(req, rule.api.search, signal, report), L('搜索时跳到了这个网站', 'The search was redirected here'))
+    const hits = core.readSearch(rule, p.doc, p.url, { titles, html: p.html })
+    const ranked = core.ranked(hits, titles)
+    if (ranked.length && ranked[0].score >= minScore) return ranked
+  }
+  return []
+}
 /** 在一个网站里搜这部番。结果直接写进这一行，别的行不受影响。 */
 async function searchOne(run, name) {
   const it = itemOf(name), row = { phase: 'busy' }, put = (x) => { if (run.stop.signal.aborted) return; run.rows.set(name, x); publish() }
@@ -593,16 +631,8 @@ async function searchOne(run, name) {
   const host = missing(rule)
   if (host) return put({ phase: 'site', host })
   try {
-    let hits = []
-    for (const word of run.word ? [run.word] : core.keywords(run.titles)) {
-      const req = core.searchRequest(rule, word)
-      row.page = req.method === 'GET' && !rule.api.search ? req.url : rule.base
-      const p = await through(() => page(req, rule.api.search, run.stop.signal), L('搜索时跳到了这个网站', 'The search was redirected here'))
-      hits = core.readSearch(rule, p.doc, p.url, { titles: run.titles, html: p.html })
-      if (hits.length) break
-    }
-    hits = core.ranked(hits, run.titles)
-    note(name, 'ok')
+    const hits = await lookup(rule, run.titles, run.word, run.stop.signal, row)
+    note(name, 'ok', it)
     if (!hits.length) return put({ phase: 'none' })
     // 名字一模一样的只有一个时，顺手把它有几条线路、更新到第几集也取来。取不到不影响选。
     if (hits[0].score === 3 && hits[1]?.score !== 3) { put({ phase: 'busy', hits }); try { const roads = await roadsOf(rule, hits[0], { signal: run.stop.signal }); return put({ phase: 'hit', hits, roads }) } catch { /* 选的时候再说 */ } }
@@ -610,7 +640,7 @@ async function searchOne(run, name) {
   } catch (e) {
     if (e.code === 'stopped') return
     if (!e.code) console.error('[sources]', e)
-    note(name, e.code || 'stale'); put({ phase: 'err', err: e.code ? e : core.fail('stale'), page: e.page || row.page || rule.base })
+    note(name, e.code || 'stale', it); put({ phase: 'err', err: e.code ? e : core.fail('stale'), page: e.page || row.page || rule.base })
   }
 }
 function newRun(show, word) {
@@ -630,19 +660,28 @@ async function search(show, word) {
   await Promise.all(Array.from({ length: 4 }, async () => { while (line.length && !run.stop.signal.aborted) await searchOne(run, line.shift()) }))
 }
 async function choose(show, name, hit, road = 0) {
-  const { rule } = ruleOf(itemOf(name) || { raw: {} }); if (!rule) return false
+  const it = itemOf(name), { rule } = ruleOf(it || { raw: {} }); if (!rule) return false
   let roads = null
-  try { roads = await through(() => roadsOf(rule, hit), L('打开番剧页时跳到了这个网站', 'The show page was redirected here')) } catch (e) { toast(errText(e), { level: 'warning', key: 'error' }); if (e.code === 'stale') note(name, 'stale'); return false }
+  try { roads = await through(() => roadsOf(rule, hit), L('打开番剧页时跳到了这个网站', 'The show page was redirected here')) } catch (e) { toast(errText(e), { level: 'warning', key: 'error' }); if (e.code === 'stale') note(name, 'stale', it); return false }
   const ok = await edit(core.putPick(show.id, { rule: name, title: hit.title, url: hit.url, ...(hit.source === undefined ? {} : { source: hit.source }), road, count: roads.length, latest: core.latest(roads[road] || roads[0]), at: Date.now() }))
   if (ok) { state.runs.get(show.id)?.stop.abort(); state.runs.delete(show.id); publish() }
   return ok
 }
 /** 打开网站让用户自己做验证，关掉窗口后接着用。 */
-async function passCheck(url) {
-  try { await ctx.sites.openCheck(url); checked.add(core.hostOf(url)); return true } catch (e) {
-    if (e.code === 'sites_not_allowed' && e.hosts?.length && (await allow(e.hosts.map((host) => ({ host, reason: L('验证页面跳到了这个网站', 'The check was redirected here') }))))) return passCheck(url)
-    toast(L('没有打开验证窗口。', "The check window didn't open."), { level: 'warning', key: 'error' }); return false
-  }
+let verifying = false
+async function passCheck(url, signal) {
+  if (verifying || signal?.aborted) return false
+  verifying = true; publish()
+  try {
+    while (!signal?.aborted) {
+      try { await ctx.sites.openCheck(url); checked.add(core.hostOf(url)); return true } catch (e) {
+        if (signal?.aborted) return false
+        if (e.code === 'sites_not_allowed' && e.hosts?.length && await allow(e.hosts.map((host) => ({ host, reason: L('验证页面跳到了这个网站', 'The check was redirected here') })))) continue
+        toast(e.code === 'sites_busy' ? errText(e) : L('没有打开验证窗口。', "The check window didn't open."), { level: 'warning', key: 'error' })
+        return false
+      }
+    }
+  } finally { verifying = false; publish() }
 }
 
 // ── 规则仓库 ───────────────────────────────────────────────────────────────
@@ -665,7 +704,7 @@ async function checkRepos({ auto } = {}) {
           if (!x || !core.newer(x.version, core.line(it.raw.version))) continue
           try { const raw = await getRule(x); core.rule(raw); fresh.push({ raw, from: repo.url }) } catch (e) { state.updates.set(x.name, { version: x.version, err: e }) }
         }
-        if (fresh.length) { const now = await change(core.renewRules(repo.url, fresh, Date.now())); found += fresh.filter((f) => now.rules.some((x) => x.raw === f.raw)).length; for (const f of fresh) { state.updates.delete(core.line(f.raw.name)); state.status.delete(core.line(f.raw.name)) } }
+        if (fresh.length) { const now = await change(core.renewRules(repo.url, fresh, Date.now())); found += fresh.filter((f) => now.rules.some((x) => x.raw === f.raw)).length; for (const f of fresh) state.updates.delete(core.line(f.raw.name)) }
         await change(core.touchRepo(repo.url, { at: Date.now() }))
       } catch (e) { if (off.signal.aborted) return; failed++; if (auto) await change(core.touchRepo(repo.url, { at: Date.now() - 20 * HOUR })).catch(() => {}); console.warn('[sources] repo', e.code || e) }
     }
@@ -682,12 +721,13 @@ function play(show, n, o = {}) {
   keepPos(); job?.stop.abort()
   job = { stop: new AbortController(), found: [], turn: 0, tries: { expired: 0, network: 0, asked: new Set() } }
   state.play = { ...(state.play?.show === show ? { roads: state.play.roads } : {}), show, n, info, road: o.road ?? null, phase: 'finding', step: 'page', err: null, source: null, startAt: 0, seekAt: Number.isFinite(o.seekAt) ? o.seekAt : null, told: false, pos: 0, dur: 0, page: '' }
+  writeLs('last', { show, n })
   ctx.openView('player')
   const j = job
   publish(); find(j, state.play).catch((e) => { if (e.code !== 'stopped') stopWith(j, e) })
 }
 const current = (j) => j === job && !j.stop.signal.aborted
-function stopWith(j, e) { if (j !== job || off.signal.aborted) return; if (!e.code) console.error('[sources]', e); Object.assign(state.play, { phase: 'error', err: e.code ? e : core.fail('no-video') }); publish() }
+function stopWith(j, e) { if (!current(j) || off.signal.aborted) return; if (!e.code) console.error('[sources]', e); Object.assign(state.play, { phase: 'error', err: e.code ? e : core.fail('no-video') }); publish() }
 /** 界面上写的番名。title 是搜索用的中文名。 */
 const nameIn = (info) => info?.name || info?.title || ''
 const epOf = (info, n) => info?.episodes?.find((x) => x.n === n)
@@ -712,29 +752,53 @@ async function find(j, p, { again } = {}) {
   if (road < 0) { p.road ??= Math.min(want, roads.length - 1); throw core.fail('no-episode') }
   p.road = road
   const latest = core.latest(roads[road])
-  if (road !== pick.road || latest !== pick.latest || roads.length !== pick.count) edit(core.putPick(p.show, { ...pick, road, latest, count: roads.length }))
+  if (road !== pick.road || latest !== pick.latest || roads.length !== pick.count) {
+    edit((doc) => {
+      const stored = doc.picks[p.show]
+      if (!current(j) || !stored || stored.rule !== pick.rule || stored.url !== pick.url || stored.source !== pick.source) return null
+      return core.putPick(p.show, { ...stored, road, latest, count: roads.length })(doc)
+    })
+  }
   const ep = roads[road].eps[core.findEpisode(roads[road], p.n, label)]
   p.page = ep.url; p.step = 'video'; publish()
-  if (/\.(m3u8|mp4|webm)(\?|$)/i.test(ep.url)) j.found = [{ url: ep.url, referer: rule.referer || `${new URL(rule.base).origin}/` }]
-  else j.found = await videosIn(j, ep.url)
+  const found = await videosIn(ep.url, rule, j.stop.signal, j.tries.asked)
   alive()
-  j.turn = 0
+  j.found = found; j.turn = 0
   if (!ctx.ui.mountVideoPlayer) throw core.fail('no-player')
   p.startAt = p.seekAt !== null ? 0 : again ? p.pos : core.posOf(state.doc, p.show, p.n)?.t ?? 0
   p.source = j.found[0]; p.phase = 'ready'; p.key = {}; publish()
 }
-async function videosIn(j, url) {
+function waitForSite(signal) {
+  return new Promise((resolve, reject) => {
+    const cancel = () => { clearTimeout(timer); reject(core.fail('stopped')) }
+    const timer = setTimeout(() => { signal.removeEventListener('abort', cancel); resolve() }, 1500)
+    if (signal.aborted) cancel()
+    else signal.addEventListener('abort', cancel, { once: true })
+  })
+}
+const directVideo = (url) => /\.(m3u8|mp4|webm)(\?|$)/i.test(url)
+async function videosIn(url, rule, signal, asked) {
+  if (directVideo(url)) return [{ url, referer: rule.referer || `${new URL(rule.base).origin}/` }]
   for (let i = 0; ; i++) {
-    try { return await ctx.sites.findVideo(url, { signal: j.stop.signal }) } catch (e) {
-      if (!current(j)) throw core.fail('stopped')
-      if (e.code === 'sites_not_allowed' && i < 4 && e.hosts?.length && !j.tries.asked.has(e.hosts[0])) { j.tries.asked.add(e.hosts[0]); if (await allow(e.hosts.map((host) => ({ host, reason: L('播放页跳到了这个网站', 'The page was redirected here') })))) continue; throw core.fail('need-site', { host: e.hosts[0] }) }
-      if (e.code === 'sites_busy' && i < 4) { await new Promise((r) => setTimeout(r, 1500)); continue }
-      throw core.fail({ sites_check_needed: 'check', sites_no_video: 'no-video', sites_timeout: 'timeout', sites_not_allowed: 'need-site' }[e.code] || 'offline', { page: url, host: e.hosts?.[0] })
+    if (signal.aborted) throw core.fail('stopped')
+    try {
+      const found = await ctx.sites.findVideo(url, { signal })
+      if (!found.length) throw core.fail('sites_no_video')
+      return found
+    } catch (e) {
+      if (signal.aborted) throw core.fail('stopped')
+      if (e.code === 'sites_not_allowed' && i < 4 && e.hosts?.length && !asked.has(e.hosts[0])) {
+        asked.add(e.hosts[0])
+        if (await allow(e.hosts.map((host) => ({ host, reason: L('播放页跳到了这个网站', 'The page was redirected here') })))) continue
+      }
+      if (e.code === 'sites_busy' && i < 4) { await waitForSite(signal); continue }
+      throw core.fail({ sites_busy: 'sites_busy', sites_check_needed: 'check', sites_no_video: 'no-video', sites_timeout: 'timeout', sites_not_allowed: 'need-site' }[e.code] || 'offline', { page: url, host: e.hosts?.[0], hostCode: e.code, status: e.status })
     }
   }
 }
 /** 问视频网址时顺带问「以后换了地址也允许」。只有在网站的页面里找到的视频能这样问，规则直接给的地址不行。 */
-const followOf = (j, p) => { const host = core.hostOf(p.page); return j.found[j.turn]?.id && can(host) ? { videosFrom: host } : undefined }
+const followOf = (video, page) => { const host = core.hostOf(page); return video?.id && can(host) ? { videosFrom: host } : undefined }
+const videoSource = (video) => video.id ? { found: video.id } : video
 /** 播放器报错。能自己接着来的接着来，不能的停下来说清楚。 */
 async function playerError(j, e) {
   if (!current(j)) return
@@ -747,7 +811,7 @@ async function playerError(j, e) {
     // 网站本身刚被收回：不再接着问视频网址，停下说明。
     const page = core.hostOf(p.page)
     if (j.found[j.turn]?.id && !can(page)) return stopWith(j, core.fail('need-site', { host: page }))
-    const host = e.hosts?.[0] || '', from = followOf(j, p)
+    const host = e.hosts?.[0] || '', from = followOf(j.found[j.turn], p.page)
     if (!j.tries.asked.has(host)) {
       j.tries.asked.add(host); p.phase = 'asking'; p.host = host; publish()
       const ok = await allow((e.hosts || []).map((h) => ({ host: h, reason: L(`《${nameIn(p.info)}》的视频放在这里`, `"${nameIn(p.info)}" is stored here`) })), from)
@@ -763,11 +827,14 @@ async function playerError(j, e) {
 }
 let savedAt = 0
 /** 记下放到哪里。隔一会儿记一次，暂停、换集、关页面时也记。看完了就清掉，下次从头放。 */
-function keepPos() {
+function keepPos({ force = false } = {}) {
   const p = state.play
-  if (!p || p.told || p.pos < 5 || Math.abs(p.pos - (p.kept ?? -9)) < 3) return
+  if (!p || p.told || p.seekAt !== null) return
+  if (!force && (p.pos < 5 || Math.abs(p.pos - (p.kept ?? -9)) < 3)) return
+  // 还没接通时的初始 0 不是用户退回了片头。
+  if (p.pos === 0 && !['playing', 'paused'].includes(p.mediaPhase)) return
   p.kept = p.pos; savedAt = Date.now()
-  change(core.putPos(p.show, p.n, p.pos, p.dur, Date.now())).catch((e) => { if (!p.warned) { p.warned = true; toast(errText(e), { level: 'warning', key: 'error' }) } })
+  change(core.putPos(p.show, p.n, p.pos < 5 ? 0 : p.pos, p.dur, Date.now())).catch((e) => { if (!p.warned) { p.warned = true; toast(errText(e), { level: 'warning', key: 'error' }) } })
 }
 /** 看完了：告诉 Filifili，由它记。它只往前记，也能撤销。 */
 function finished(p) {
@@ -814,11 +881,199 @@ function playerState(j, s) {
 }
 const nextOf = (p) => { const e = epOf(p.info, p.n + 1); return e && e.aired !== false ? e.n : null }
 
-// ── 画界面 ─────────────────────────────────────────────────────────────────
+// ── 连接测试。每次只保留这条规则查到的选集和视频，不借用正在播放的 job。 ──
+function previewVideo(source, signal, mount, timeout = 20_000) {
+  return new Promise((resolve, reject) => {
+    let handle, done = false, last
+    const finish = (err) => {
+      if (done) return
+      done = true
+      clearTimeout(timer); signal.removeEventListener('abort', cancel)
+      if (err) reject(err); else resolve()
+      handle?.dispose()
+    }
+    const cancel = () => finish(core.fail('stopped'))
+    const timer = setTimeout(() => finish(core.fail('play-timeout')), timeout)
+    if (signal.aborted) return cancel()
+    signal.addEventListener('abort', cancel, { once: true })
+    try {
+      handle = mount({
+        source: videoSource(source), autoplay: true,
+        onState({ position, phase }) {
+          if (!Number.isFinite(position)) return
+          if (position > 0 && (phase === 'playing' || (last !== undefined && position > last))) finish()
+          last = position
+        },
+        onError(e) { finish(core.fail(e.reason, { hostCode: e.reason, status: e.status, hosts: e.hosts })) },
+      })
+      if (done) handle.dispose() // 挂载时就收到了回调
+    } catch { finish(core.fail('no-player')) }
+  })
+}
+async function testPlayback(row, signal, mount) {
+  for (const video of row.videos) {
+    row.steps[4].host = core.hostOf(video.url)
+    for (;;) {
+      if (signal.aborted) throw core.fail('stopped')
+      try { return await previewVideo(video, signal, mount) } catch (e) {
+        if (signal.aborted) throw core.fail('stopped')
+        if (e.code === 'unsupported' && video !== row.videos.at(-1)) break
+        if (e.code !== 'not-allowed') throw e
+        await readSites()
+        if (signal.aborted) throw core.fail('stopped')
+        if (state.sitesErr) throw core.fail('sites-unreadable')
+        const from = followOf(video, row.url)
+        if (video.id && !from) throw core.fail('need-site', { host: core.hostOf(row.url), hostCode: e.code })
+        const sites = (e.hosts || []).map((host) => ({ host, reason: L('测试这个网站的视频', 'Test video from this website') }))
+        const host = sites[0]?.host || core.hostOf(video.url)
+        if (sites.length && !row.asked.has(host)) {
+          for (const s of sites) row.asked.add(s.host)
+          if (await allow(sites, from)) continue
+        }
+        throw core.fail('video-denied', { host: sites.find((s) => !can(s.host))?.host || host, hostCode: e.code })
+      }
+    }
+  }
+}
+async function testStep(row, i, signal, mount) {
+  const { rule, titles } = row, step = row.steps[i]
+  const report = (res) => {
+    step.status = res?.status
+    if (res) { step.host = core.hostOf(res.url); row.page = res.url }
+  }
+  const why = L('测试时跳到了这个网站', 'The test was redirected here')
+  switch (i) {
+    case 0: {
+      if (!rule) throw row.err
+      if (!ctx.net || !ctx.sites) throw core.fail('no-player')
+      if (state.sitesErr) throw core.fail('sites-unreadable')
+      row.page = rule.base
+      if (missing(rule)) {
+        await allow(core.hostsOf(rule).map((host) => ({ host, reason: L('测试片源规则', 'Test a source rule') })))
+        if (state.sitesErr) throw core.fail('sites-unreadable')
+        if (missing(rule)) throw core.fail('need-site', { host: missing(rule) })
+      }
+      // 首页只测连通性。有些网站没有首页，但可以搜索。
+      await through(() => get({ method: 'GET', url: rule.base, headers: rule.agent ? { 'user-agent': rule.agent } : {} }, signal, report, true), why)
+      break
+    }
+    case 1: {
+      const hits = await lookup(rule, titles, '', signal, row, report, 2)
+      if (!hits.length) throw core.fail('not-found')
+      row.hit = hits[0]
+      break
+    }
+    case 2: {
+      row.page = row.hit.url
+      const roads = await through(() => roadsOf(rule, row.hit, { signal, report, cache: false }), why)
+      const first = roads[0]
+      row.url = first.eps[Math.max(0, core.findEpisode(first, 1))].url
+      break
+    }
+    case 3:
+      row.page = row.url
+      step.host = core.hostOf(row.url)
+      row.videos = await videosIn(row.url, rule, signal, row.asked)
+      step.direct = directVideo(row.url)
+      break
+    case 4: return testPlayback(row, signal, mount)
+  }
+}
+
+/** 两条规则并排测。查视频和试播共用一个位置。要人工验证的先让出位置，验证完从失败的那一步接着跑。 */
+function connectionTests(items, titles, mount, changed = () => {}) {
+  const stop = new AbortController(), { signal } = stop
+  const rows = items.map((item, index) => ({
+    ...ruleOf(item), item, index, name: core.nameOf(item), titles, asked: new Set(), next: 0,
+    steps: Array.from({ length: 5 }, () => ({ state: 'skip' })),
+  }))
+  const waiting = [...rows]
+  let running = 0, videoTail = Promise.resolve()
+  const alive = () => !signal.aborted && !off.signal.aborted
+  const busy = () => alive() && !!(running || waiting.length)
+  function record(row) {
+    const current = itemOf(row.name)
+    if (!current || JSON.stringify(current.raw) !== JSON.stringify(row.item.raw)) return
+    const test = { at: Date.now(), step: row.next === 5 ? 0 : row.next + 1, code: row.steps[row.next]?.code || 'ok', version: row.rule?.version }
+    saveStatus(row.name, { test }, row.item)
+    publish()
+  }
+  async function advance(row, end) {
+    while (alive() && row.next < end) {
+      const i = row.next, started = Date.now()
+      const step = row.steps[i] = { state: 'running', started }
+      changed(row)
+      try {
+        await testStep(row, i, signal, mount)
+        if (!alive()) return
+        step.state = 'pass'; row.next++
+      } catch (e) {
+        if (!alive()) return
+        step.state = 'fail'; step.code = e.code || 'offline'
+        step.hostCode = e.hostCode
+        step.status = e.status ?? step.status
+        step.host = e.host || step.host
+        step.level = e.level
+        if (step.code === 'check') row.check = e.page || row.page
+      }
+      step.ms = Date.now() - started
+      changed(row)
+      if (step.state === 'fail') break
+    }
+  }
+  async function run(row) {
+    if (row.check) {
+      const passed = await passCheck(row.check, signal)
+      row.verifying = false
+      if (alive()) for (const other of rows) if (other.check) changed(other)
+      if (!passed || !alive()) return
+      row.check = null
+    }
+    await advance(row, 3)
+    if (alive() && row.next >= 3) {
+      const turn = videoTail.then(() => advance(row, 5))
+      videoTail = turn.catch(() => {})
+      await turn
+    }
+    if (alive()) record(row)
+  }
+  function pump() {
+    while (alive() && running < 2 && waiting.length) {
+      const row = waiting.shift()
+      running++
+      run(row).finally(() => { running--; if (alive()) { pump(); changed(row) } }).catch((e) => console.error('[sources]', e))
+    }
+  }
+  function cancel() {
+    if (signal.aborted) return
+    stop.abort()
+    off.signal.removeEventListener('abort', cancel)
+    waiting.length = 0
+    for (const row of rows) {
+      const step = row.steps[row.next]
+      if (step && (step.state !== 'fail' || row.check)) {
+        if (step.state === 'running') step.ms = Date.now() - step.started
+        Object.assign(step, { state: 'stopped', code: 'stopped' })
+      }
+      row.verifying = false; row.check = null
+    }
+  }
+  off.signal.addEventListener('abort', cancel, { once: true })
+  return {
+    rows, busy, start: pump, cancel,
+    verify(row) {
+      if (!alive() || !row.check || verifying || rows.some((r) => r.verifying)) return
+      row.verifying = true; waiting.push(row); pump()
+      for (const other of rows) if (other.check) changed(other)
+    },
+  }
+}
+
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
-// 宿主的图标表里没有相机
+// 宿主的图标表里没有相机和返回箭头
 const CAMERA = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5h6l2 3h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1h3z"/><circle cx="12" cy="13" r="3.2"/></svg>'
-const ic = (n, size = 14) => (n === 'camera' ? `<i class="fls-ic">${CAMERA}</i>` : `<i class="fls-ic" data-ic="${n}" data-size="${size}"></i>`)
+const BACK = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg>'
+const ic = (n, size = 14) => (n === 'camera' || n === 'back' ? `<i class="fls-ic">${n === 'back' ? BACK : CAMERA}</i>` : `<i class="fls-ic" data-ic="${n}" data-size="${size}"></i>`)
 const btn = (act, label, icon = '', cls = 'ghost', more = '') => `<button type="button" class="btn sm ${cls}" data-act="${esc(act)}"${more}>${icon ? ic(icon) : ''}<span>${esc(label)}</span></button>`
 const ib = (act, icon, tip) => `<button type="button" class="fls-ib" data-act="${esc(act)}" aria-label="${esc(tip)}" data-tip="${esc(tip)}">${ic(icon, 16)}</button>`
 const SPIN = '<i class="fls-spin" aria-hidden="true"></i>'
@@ -869,7 +1124,16 @@ const guard = (paint) => () => { try { paint() } catch (e) { console.error('[sou
 
 // ── 详情页里的一块 ─────────────────────────────────────────────────────────
 const row = (k, title, sub, act = '', tone = '') => ({ k, cls: 'fls-row', html: `<div class="fls-rt"><b>${esc(title)}</b><small${tone ? ` class="fls-${tone}"` : ''}>${esc(sub)}</small></div>${act}` })
+const testSiteButton = (name) => btn(`test:${name}`, L('测试这个网站', 'Test this website'))
 function rowOf(show, name, r) {
+  const part = sourceRow(name, r)
+  if (r && ['none', 'site', 'bad', 'err'].includes(r.phase)) {
+    part.cls += ' fls-failed'
+    part.html += testSiteButton(name)
+  }
+  return part
+}
+function sourceRow(name, r) {
   const k = `r:${name}`, first = r?.hits?.[0]
   if (!r || r.phase === 'busy') return row(k, name, L('正在搜…', 'Searching…'), SPIN)
   if (r.phase === 'hit') return row(k, name, [L(`《${first.title}》`, first.title), L(`${r.roads.length} 条线路`, `${r.roads.length} ${r.roads.length === 1 ? 'line' : 'lines'}`), L(`更新到第 ${core.latest(r.roads[0])} 集`, `up to ep ${core.latest(r.roads[0])}`)].join(' · '), `${r.hits.length > 1 ? btn(`hits:${name}`, L('别的结果', 'Others')) : ''}${btn(`use:${name}`, L('用这个', 'Use this'))}`)
@@ -878,7 +1142,7 @@ function rowOf(show, name, r) {
   if (r.phase === 'site') return state.sites.get(r.host) === 'refused' ? row(k, name, L(`你没有允许访问 ${r.host}`, `You didn't allow ${r.host}`), btn('settings', L('去设置里改', 'Change in settings')), 'warn') : row(k, name, L(`还没有允许访问 ${r.host}`, `${r.host} has not been allowed yet`), btn(`allow:${name}`, L('允许…', 'Allow…')), 'warn')
   if (r.phase === 'bad') return row(k, name, errText(r.err), btn(`fix:${name}`, L('看看怎么办', 'What to do')), 'bad')
   const c = r.err.code
-  if (c === 'check') return row(k, name, errText(r.err), btn(`check:${name}`, L('去验证', 'Do the check'), 'external-link'), 'warn')
+  if (c === 'check') return row(k, name, errText(r.err), btn(`check:${name}`, L('去验证', 'Do the check'), 'external-link', 'ghost', verifying ? ' disabled' : ''), 'warn')
   if (c === 'need-site') return row(k, name, errText(r.err), btn(`again:${name}`, L('再试一次', 'Try again')), 'warn')
   return ['stale', 'rule-slow'].includes(c) ? row(k, name, errText(r.err), btn(`fix:${name}`, L('看看怎么办', 'What to do')), 'bad') : row(k, name, errText(r.err), btn(`again:${name}`, L('再试一次', 'Try again')), 'bad')
 }
@@ -903,7 +1167,7 @@ function panelParts(show) {
 function panelAct(show, k, x, el) {
   const run = state.runs.get(show.id), r = run?.rows.get(x)
   ;({
-    add: () => addDialog(show), rules: () => ctx.openView('rules'), reload: () => load(), sites: () => readSites(), settings: openSettings,
+    add: () => addDialog(show), rules: () => openRules(show), test: () => testDialog(x, show), reload: () => load(), sites: () => readSites(), settings: openSettings,
     search: () => search(show, run?.word), back: () => { run?.stop.abort(); state.runs.delete(show.id); publish() },
     play: () => play(show.id, Number(x)), use: () => busy(el, () => choose(show, x, r.hits[0])), hits: () => resultsDialog(show, x, r), word: () => wordDialog(show),
     allow: async () => { await allowRules([x]); if (run) searchOne(run, x) }, again: () => searchOne(run, x), fix: () => fixDialog(show, x, r),
@@ -947,7 +1211,6 @@ function addDialog(show) {
     if (!got.rules.length) { d.close(); repoDialog(show, got.links[0]); return }
     const names = got.rules.map((x) => x.rule.name)
     if (!(await edit(core.putRules(got.rules.map((x) => ({ raw: x.raw })), Date.now())))) return false
-    for (const n of names) state.status.delete(n)
     d.close(); await afterAdd(show, names)
   }
   const d = dialog({
@@ -1039,7 +1302,171 @@ async function fixDialog(show, name, r) {
   return d
 }
 
+// ── 测试窗口 ───────────────────────────────────────────────────────────────
+const stepNames = () => [L('打开网站', 'Open website'), L('搜到番', 'Find show'), L('读出选集', 'Read episodes'), L('在播放页找到视频', 'Find video on page'), L('视频能播放', 'Play video')]
+function stepName(step, i, withStatus = true) {
+  const name = stepNames()[i]
+  if (step.direct) return name + ' · ' + L('规则直接给了视频地址', 'The rule provided a direct video URL')
+  return withStatus && i === 0 && Number.isInteger(step.status) ? name + ' · HTTP ' + step.status : name
+}
+const stepState = (step) => ({ stopped: L('已停止', 'Stopped'), running: L('进行中', 'Running'), pass: L('通过', 'Passed'), fail: L('失败', 'Failed'), skip: L('没试到', 'Not tested') })[step.state]
+const elapsed = (step) => {
+  const ms = step.state === 'running' ? Date.now() - step.started : step.ms
+  return ms == null ? '—' : ms < 1000 ? L(`${ms} 毫秒`, `${ms} ms`) : L(`${(ms / 1000).toFixed(1)} 秒`, `${(ms / 1000).toFixed(1)} s`)
+}
+function testReason(step) {
+  const reason = errText(step)
+  if (step.code === 'not-found') return reason
+  if (step.code === 'expired') return L('视频地址过期了。再测一次。', 'The video address expired. Test again.')
+  const hint = {
+    check: L('验证完关掉窗口，会接着测。', 'Close the verification window to resume.'),
+    stale: L('更新规则再测。', 'Update the rule and try again.'),
+    'no-video': L('检查规则，或换个网站。', 'Check the rule or try another website.'),
+    unsupported: L('换个网站试试。', 'Try a different website.'),
+    'need-site': L('去设置里改许可。', 'Check permissions in settings.'),
+    'video-denied': L('去设置里改许可。', 'Check permissions in settings.'),
+    'no-player': L('请更新 Forsion。', 'Update Forsion.'),
+  }[step.code] || L('稍后再测，或换个网站。', 'Try again later or use another website.')
+  return [reason, hint].join(L('', ' '))
+}
+function testSummary(test) {
+  if (!test.step) return L('能播', 'Playable')
+  if (test.code === 'not-found') return L('第 2 步没找到这部番', 'Step 2 · Show not found')
+  return L(`第 ${test.step} 步失败`, `Step ${test.step} failed`)
+}
+function lastTest(it) {
+  const status = state.status.get(core.nameOf(it)), test = status?.test
+  return test && test.at >= (status.at || 0) && status.identity === ruleIdentity(it) ? `${testSummary(test)} · ${dayText(test.at)}` : ''
+}
+// 报告只取主机名和固定格式的代号。规则名、番名和报错原文都可能带完整网址。
+function testText(rows) {
+  const lines = [`Filifili ${L('片源', 'Sources')} ${APP.version}`]
+  const code = (v) => typeof v === 'string' && /^[a-z0-9_-]{1,64}$/i.test(v) ? v : '—'
+  for (const [index, row] of rows.entries()) {
+    lines.push('', `#${index + 1} ${core.hostOf(row.rule?.base) || '—'}`)
+    row.steps.forEach((step, i) => {
+      const host = step.host && core.hostOf('https://' + step.host)
+      lines.push([`${i + 1}. ${stepName(step, i, false)}`, stepState(step), elapsed(step), host,
+        `${L('错误码', 'Error')} ${code(step.code)}`, `Forsion ${code(step.hostCode)}`, `HTTP ${Number.isInteger(step.status) ? step.status : '—'}`].filter(Boolean).join(' · '))
+    })
+  }
+  return lines.join('\n')
+}
+function recentShow() {
+  const last = readLs('last')?.show
+  return ask() || state.play?.info || (last && (ask(last) || state.doc?.picks[last]))
+}
+function testDialog(name, show) {
+  const items = name ? [itemOf(name)].filter(Boolean) : active()
+  if (!items.length) return toast(errText({ code: 'rule-gone' }), { level: 'warning' })
+  const titles = titlesOf(show || recentShow())
+  let batch, timer, un, syncCheck, revision = 0
+  const cleanup = () => { batch?.cancel(); clearInterval(timer); un?.(); subs.delete(syncCheck) }
+  dialog({
+    title: L('连接测试', 'Connection test'), actions: [{ label: L('关闭', 'Close') }],
+    mount(el) {
+      el.innerHTML = `<label>${esc(L('番名', 'Show title'))}<input class="fls-in" type="text" placeholder="${esc(L('填一个番名', 'Enter a show title'))}"></label>
+        <div class="fls-line">${btn('start', L('开始测试', 'Start test'), 'play', 'primary')}${btn('stop', L('停止', 'Stop'), '', 'ghost', ' hidden')}${btn('copy', L('复制结果', 'Copy results'), 'copy', 'ghost', ' disabled')}<small role="status"></small></div>
+        <div class="fls-preview" hidden></div><div class="fls-tests"></div>`
+      icons(el)
+      const input = el.querySelector('input'), list = el.querySelector('.fls-tests'), preview = el.querySelector('.fls-preview')
+      const button = (act) => el.querySelector(`[data-act="${act}"]`), note = el.querySelector('[role=status]')
+      const copyLabel = button('copy').querySelector('span')
+      input.value = titles[0] || ''
+      const mount = (opts) => {
+        preview.hidden = false
+        try {
+          const handle = ctx.ui.mountVideoPlayer(preview, opts)
+          return { dispose() { handle.dispose(); preview.hidden = true } }
+        } catch (e) { preview.hidden = true; throw e }
+      }
+      const paint = (row) => {
+        const busy = batch.busy()
+        button('start').hidden = busy; button('stop').hidden = !busy
+        button('copy').disabled = false
+        revision++; copyLabel.textContent = L('复制结果', 'Copy results')
+        const i = row.index, block = list.children[i]
+        const step = row.steps[row.next], failed = step?.state === 'fail'
+        const result = step?.state === 'stopped' ? stepState(step) : failed || row.next === 5
+          ? testSummary({ step: failed ? row.next + 1 : 0, code: row.steps[row.next]?.code }) : ''
+        const steps = row.steps.map((s, j) => `<div class="fls-step" data-step="${j + 1}" data-state="${s.state}"><span>${j + 1}. ${esc(stepName(s, j))}</span><span>${esc(stepState(s))}</span><small>${esc(elapsed(s))}</small></div>`).join('')
+        block.innerHTML = `<div class="fls-line"><b>${esc(row.name)}</b><small>${esc(result)}</small></div>${steps}
+          ${failed ? `<p>${esc(testReason(row.steps[row.next]))}</p>` : ''}
+          ${row.check ? btn(`verify:${i}`, row.verifying ? L('等你验证', 'Waiting for you') : L('去验证', 'Verify'), 'external-link', 'ghost', verifying || batch.rows.some((r) => r.verifying) ? ' disabled' : '') : ''}`
+        icons(block)
+        if (result && !block.dataset.finished) block.dataset.motion = 'enter'
+        block.dataset.finished = result
+      }
+      let wasVerifying = verifying
+      syncCheck = () => {
+        if (wasVerifying === verifying) return
+        wasVerifying = verifying
+        for (const row of batch?.rows || []) if (row.check) paint(row)
+      }
+      subs.add(syncCheck)
+      function start() {
+        const word = input.value.trim()
+        if (!word) { input.focus(); note.textContent = L('先填一个番名。', 'Enter a show title first.'); return }
+        batch?.cancel()
+        note.textContent = L(`测的是《${word}》`, `Testing “${word}”`)
+        list.replaceChildren(...items.map((_, i) => {
+          const block = document.createElement('div')
+          block.dataset.index = String(i)
+          return block
+        }))
+        batch = connectionTests(items, word === titles[0] ? titles : [word], mount, paint)
+        batch.rows.forEach(paint)
+        batch.start()
+      }
+      un = listen(el, async (k, x) => {
+        if (k === 'start') start()
+        if (k === 'stop') { batch.cancel(); batch.rows.forEach(paint) }
+        if (k === 'verify') batch.verify(batch.rows[Number(x)])
+        if (k === 'copy') {
+          const copied = revision
+          try {
+            await navigator.clipboard.writeText(testText(batch.rows))
+            if (copied === revision) copyLabel.textContent = L('已复制', 'Copied')
+          } catch { if (copied === revision) copyLabel.textContent = L('复制失败，重试', 'Copy failed. Retry') }
+        }
+      })
+      input.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' || e.isComposing) return
+        e.preventDefault(); e.stopPropagation()
+        if (!batch?.busy()) start()
+      })
+      timer = setInterval(() => {
+        if (!batch?.busy()) return
+        for (const el of list.querySelectorAll('[data-state="running"]')) {
+          const step = batch.rows[Number(el.parentElement.dataset.index)].steps[Number(el.dataset.step) - 1]
+          el.lastChild.textContent = elapsed(step)
+        }
+      }, 500)
+      if (input.value) start(); else queueMicrotask(() => input.focus())
+      return cleanup
+    },
+  })
+}
+
 // ── 规则页 ─────────────────────────────────────────────────────────────────
+let rulesFrom = null
+function openRules(show) {
+  rulesFrom = show
+  ctx.openView('rules'); publish()
+}
+function backButton(info) {
+  const name = nameIn(info) || 'Filifili'
+  return btn('return', name, 'back', 'ghost', ` aria-label="${esc(L(`返回${name}`, `Back to ${name}`))}"`)
+}
+function returnToShow(view, id) {
+  if (view === 'player') {
+    keepPos({ force: true })
+    job?.stop.abort(); job = null
+    state.play = null; publish()
+  }
+  say('open', { show: id ?? null, returning: true })
+  ctx.closeView?.(view)
+}
 function ruleState(it) {
   if (it.on === false) return [L('停用', 'Off'), '']
   const { rule, err } = ruleOf(it)
@@ -1047,23 +1474,26 @@ function ruleState(it) {
   if (state.sitesErr) return ['', '']
   const host = missing(rule)
   if (host) return state.sites.get(host) === 'refused' ? [L('没有允许', 'Not allowed'), 'warn'] : [L('还没允许', 'Not allowed yet'), 'warn']
-  const s = state.status.get(rule.name)?.s
+  const status = state.status.get(rule.name), s = status?.s
+  if (lastTest(it)) return ['', '']
   return s === 'check' ? [L('要验证', 'Wants a check'), 'warn'] : ['stale', 'rule-slow'].includes(s) ? [L('失效', "Doesn't match"), 'bad'] : ['offline', 'timeout', 'http'].includes(s) ? [L('上次没连上', 'Unreachable last time'), 'warn'] : s === 'ok' ? [L('能用', 'Works'), ''] : [L('还没用过', 'Not used yet'), '']
 }
 function rulesParts() {
-  const doc = state.doc, top = { k: 'top', cls: 'fls-top', still: true, html: `<div class="fls-rt"><h2>${esc(L('片源规则', 'Source rules'))}</h2><small>${esc(L('搜片源时按这里的顺序。规则只写「在页面哪里找」，不能带程序。', 'Websites are searched in this order. A rule only says where to look on a page. It can’t contain code.'))}</small></div>${doc?.repos.length ? btn('check', state.checking ? L('正在检查…', 'Checking…') : L('检查更新', 'Check for updates'), 'refresh', 'ghost', state.checking ? ' disabled' : '') : ''}${doc && !state.blocked ? btn('add', L('添加规则', 'Add rules'), 'plus', 'primary') : ''}` }
+  const doc = state.doc, top = { k: 'top', cls: 'fls-top', still: true, html: `<div class="fls-rt"><h2>${esc(L('片源规则', 'Source rules'))}</h2><small>${esc(L('搜片源时按这里的顺序。规则只写「在页面哪里找」，不能带程序。', 'Websites are searched in this order. A rule only says where to look on a page. It can’t contain code.'))}</small></div>${active().length && ctx.sites ? btn('testAll', L('全部测试', 'Test all'), 'activity') : ''}${doc?.repos.length ? btn('check', state.checking ? L('正在检查…', 'Checking…') : L('检查更新', 'Check for updates'), 'refresh', 'ghost', state.checking ? ' disabled' : '') : ''}${doc && !state.blocked ? btn('add', L('添加规则', 'Add rules'), 'plus', 'primary') : ''}` }
   if (!state.ready) return [top]
   const bar = state.blocked ? [{ k: 'bar', cls: 'fls-card', html: `<div class="fls-row"><div class="fls-rt"><small>${esc(errText({ code: state.blocked }))}</small></div>${state.blocked === 'restart' ? '' : btn('reload', L('再读一次', 'Read again'))}</div>` }] : []
   if (!ctx.sites) bar.push({ k: 'old', cls: 'fls-card', html: `<div class="fls-row"><div class="fls-rt"><small>${esc(L('这个版本的 Forsion 还不能搜片源，更新后再用。', "This version of Forsion can't search sources yet. Update it first."))}</small></div></div>` })
   else if (state.sitesErr) bar.push({ k: 'sites', cls: 'fls-card', html: `<div class="fls-row"><div class="fls-rt"><small>${esc(errText({ code: 'sites-unreadable' }))}</small></div>${btn('sites', L('再读一次', 'Read again'))}</div>` })
   if (!doc) return [top, ...bar]
   if (!doc.rules.length && !doc.repos.length) return [top, ...bar, { k: 'empty', cls: 'fls-empty', html: '<div></div>', sig: L(1, 2), live: (el) => { const h = ctx.ui.mountEmptyState(el.firstChild, { icon: 'globe', title: L('还没有规则', 'No rules yet'), line: L('规则告诉片源拓展去哪个网站、在页面哪里找番剧。这里不附带任何规则。', 'A rule says which website to search and where to look on its pages. None are included.'), action: { label: L('添加规则', 'Add rules'), run: () => addDialog(null) } }); return () => h.dispose() } }]
-  const rows = doc.rules.map((it, i) => { const name = core.nameOf(it), [text, tone] = ruleState(it), host = core.hostOf(String(it.raw.baseURL).replace(/^http:/, 'https:')); return { k: `r:${name}`, cls: `fls-row fls-card${i ? '' : ' fls-first'}${i === doc.rules.length - 1 ? ' fls-last' : ''}${it.on === false ? ' fls-off' : ''}`, html: `<div class="fls-rt"><b>${esc(name)}</b><small>${esc([host, core.line(it.raw.version) ? L(`规则 ${core.line(it.raw.version)}`, `rule ${core.line(it.raw.version)}`) : ''].filter(Boolean).join(' · '))}</small></div><small${tone ? ` class="fls-${tone}"` : ''}>${esc(text)}</small>${ib(`menu:${name}`, 'more', L('更多', 'More'))}` } })
+  const rows = doc.rules.map((it, i) => { const name = core.nameOf(it), [text, tone] = ruleState(it), host = core.hostOf(String(it.raw.baseURL).replace(/^http:/, 'https:')); return { k: `r:${name}`, cls: `fls-row fls-card${i ? '' : ' fls-first'}${i === doc.rules.length - 1 ? ' fls-last' : ''}${it.on === false ? ' fls-off' : ''}`, html: `<div class="fls-rt"><b>${esc(name)}</b><small>${esc([host, core.line(it.raw.version) ? L(`规则 ${core.line(it.raw.version)}`, `rule ${core.line(it.raw.version)}`) : '', lastTest(it)].filter(Boolean).join(' · '))}</small></div><small${tone ? ` class="fls-${tone}"` : ''}>${esc(text)}</small>${ctx.sites ? btn(`test:${name}`, L('测试', 'Test')) : ''}${ib(`menu:${name}`, 'more', L('更多', 'More'))}` } })
   const repos = doc.repos.flatMap((x, i) => { const n = doc.rules.filter((r) => r.from === x.url).length, on = x.on !== false; return [{ k: `p:${x.url}`, cls: `fls-row fls-card${i ? '' : ' fls-first'}${i === doc.repos.length - 1 ? ' fls-last' : ''}`, still: true, html: `<div class="fls-rt"><b>${esc(x.url)}</b><small>${esc([on ? L('每天自动检查一次', 'Checked once a day') : L('不自动检查', 'Not checked'), x.at ? L(`${dayText(x.at)} 查过`, `last ${dayText(x.at)}`) : '', L(`${n} 条规则来自这里`, `${n} ${n === 1 ? 'rule' : 'rules'} from here`)].filter(Boolean).join(' · '))}</small></div><button type="button" class="fls-sw" role="switch" aria-checked="${on}" aria-label="${esc(L('每天自动检查', 'Check once a day'))}" data-act="repo:${esc(x.url)}"><i></i></button>${ib(`repomenu:${x.url}`, 'more', L('更多', 'More'))}` }] })
   return [top, ...bar, ...rows, ...(repos.length ? [{ k: 'h2', cls: 'fls-h', still: true, html: `<h3>${esc(L('规则仓库', 'Rule repositories'))}</h3>` }, ...repos] : [])]
 }
 function rulesAct(k, x, el) {
   const doc = state.doc
+  if (k === 'return') return returnToShow('rules', rulesFrom?.id)
+  if (k === 'test' || k === 'testAll') return testDialog(k === 'test' ? x : null, rulesFrom)
   if (k === 'add') return addDialog(null)
   if (k === 'reload') return load()
   if (k === 'sites') return readSites()
@@ -1074,7 +1504,7 @@ function rulesAct(k, x, el) {
   const it = itemOf(x), i = doc.rules.indexOf(it), { rule } = ruleOf(it), host = rule && missing(rule), st = rule && state.status.get(x)?.s
   ctx.ui.contextMenu({ anchor: el, align: 'end' }, [
     ...(host ? [{ label: state.sites.get(host) === 'refused' ? L('去设置里改许可', 'Change permission in settings') : L('允许访问…', 'Allow access…'), icon: 'shield', run: () => (state.sites.get(host) === 'refused' ? openSettings() : allowRules([x])) }] : []),
-    ...(!host && st === 'check' ? [{ label: L('去验证', 'Do the check'), icon: 'external-link', run: async () => { if (await passCheck(rule.base)) { state.status.delete(x); publish() } } }] : []),
+    ...(!host && st === 'check' ? [{ label: L('去验证', 'Do the check'), icon: 'external-link', disabled: verifying, run: async () => { if (await passCheck(rule.base)) { note(x, null, it); publish() } } }] : []),
     ...(rule ? [{ label: L('在浏览器打开网站', 'Open website in browser'), icon: 'external-link', run: () => openOut(rule.base) }] : []),
     { label: L('上移', 'Move up'), disabled: i === 0, run: () => edit(core.moveRule(x, i - 1)) }, { label: L('下移', 'Move down'), disabled: i === doc.rules.length - 1, run: () => edit(core.moveRule(x, i + 1)) },
     { label: it.on === false ? L('启用', 'Turn on') : L('停用', 'Turn off'), run: () => edit(core.editRule(x, { on: it.on === false })) },
@@ -1085,7 +1515,6 @@ async function removeRule(name) {
   const it = itemOf(name), { rule } = ruleOf(it), used = Object.values(state.doc.picks).filter((p) => p.rule === name).length
   if (!(await ctx.ui.confirm({ title: L(`删除规则「${name}」？`, `Delete the rule "${name}"?`), body: used ? L(`有 ${used} 部番正在用它，删掉后要重新选片源。看番进度不受影响。`, `${used} ${used === 1 ? 'show uses' : 'shows use'} it and will need another source. Your watch progress is not affected.`) : L('看番进度不受影响。', 'Your watch progress is not affected.'), ok: L('删除', 'Delete'), danger: true }))) return
   if (!(await edit(core.dropRule(name)))) return
-  state.status.delete(name)
   // 别的规则、仓库都用不着的网站，许可一起退掉。
   const left = new Set([...state.doc.rules.flatMap((x) => { const r = ruleOf(x).rule; return r ? core.hostsOf(r) : [] }), ...state.doc.repos.map((x) => core.hostOf(x.url))]), gone = rule ? core.hostsOf(rule).filter((h) => !left.has(h) && can(h)) : []
   if (gone.length) await ctx.sites.forget(gone).catch(() => {})
@@ -1096,8 +1525,9 @@ async function removeRule(name) {
 function coverParts(p) {
   if (p.phase === 'error') {
     const c = p.err.code, web = p.page && btn('web', L('在浏览器打开', 'Open in browser'), 'external-link')
-    const first = c === 'check' ? btn('pass', L('去验证', 'Do the check'), 'external-link', 'primary') : c === 'need-site' ? (state.sites.get(p.err.host) === 'refused' ? btn('settings', L('去设置里改', 'Change in settings'), '', 'primary') : btn('again', L('允许…', 'Allow…'), '', 'primary')) : ['no-pick', 'rule-gone'].includes(c) ? btn('detail', L('去选片源', 'Choose a source'), '', 'primary') : ['too-new', 'no-player'].includes(c) ? '' : btn('again', L('再试一次', 'Try again'), 'refresh', 'primary')
-    return [{ k: 'err', cls: 'fls-msg', html: `<b>${esc(c === 'need-site' && p.err.video ? L(`没有允许从 ${p.err.host} 取视频。`, `Loading video from ${p.err.host} was not allowed.`) : errText(p.err))}</b><small>${esc(c === 'no-episode' ? L('可以换一条线路，或过一会儿再来。', 'Try another line, or come back later.') : ['no-video', 'unsupported', 'network', 'timeout', 'expired'].includes(c) ? L('可以换一条线路，或在浏览器里看。', 'Try another line, or watch it in the browser.') : '')}</small><div class="fls-line">${web || ''}${first}</div>` }]
+    const rule = p.rule || state.doc?.picks[p.show]?.rule
+    const first = c === 'check' ? btn('pass', L('去验证', 'Do the check'), 'external-link', 'primary', verifying ? ' disabled' : '') : c === 'need-site' ? (state.sites.get(p.err.host) === 'refused' ? btn('settings', L('去设置里改', 'Change in settings'), '', 'primary') : btn('again', L('允许…', 'Allow…'), '', 'primary')) : ['no-pick', 'rule-gone'].includes(c) ? btn('detail', L('去选片源', 'Choose a source'), '', 'primary') : ['too-new', 'no-player'].includes(c) ? '' : btn('again', L('再试一次', 'Try again'), 'refresh', 'primary')
+    return [{ k: 'err', cls: 'fls-msg', html: `<b>${esc(c === 'need-site' && p.err.video ? L(`没有允许从 ${p.err.host} 取视频。`, `Loading video from ${p.err.host} was not allowed.`) : errText(p.err))}</b><small>${esc(c === 'no-episode' ? L('可以换一条线路，或过一会儿再来。', 'Try another line, or come back later.') : ['no-video', 'unsupported', 'network', 'timeout', 'expired'].includes(c) ? L('可以换一条线路，或在浏览器里看。', 'Try another line, or watch it in the browser.') : '')}</small><div class="fls-line">${web || ''}${first}${rule && itemOf(rule) ? testSiteButton(rule) : ''}</div>` }]
   }
   if (p.phase === 'asking') return [{ k: 'wait', cls: 'fls-msg', html: `<b>${esc(L('视频放在另一个网址', 'The video is at another address'))}</b><small>${esc(L(`在弹出的窗口里选要不要允许 ${p.host}`, `Choose in the window whether to allow ${p.host}`))}</small>` }]
   if (p.phase === 'finding') return [{ k: 'wait', cls: 'fls-msg', html: `${SPIN}<small>${esc(p.step === 'page' ? L('正在打开片源…', 'Opening the source…') : L('正在找视频地址…', 'Finding the video…'))}</small>` }]
@@ -1141,7 +1571,8 @@ function mountPlayer(el) {
   root.innerHTML = '<div class="fls-cols"><div class="fls-main"><div class="fls-stage"><div class="fls-video"></div><div class="fls-cover"></div></div><div class="fls-foot"></div></div><aside class="fls-side"></aside><div class="fls-idle"></div></div>'
   el.append(root)
   const [main, side, idle] = root.firstChild.children, [stage, foot] = main.children, [video, cover] = stage.children, panes = [cover, foot, side, idle].map(pane)
-  let handle = null, owner = null, key = null, seen = ''
+  const nav = document.createElement('div'); nav.className = 'fls-back'; root.prepend(nav)
+  let handle = null, owner = null, key = null, seen = '', backHtml = ''
   const drop = () => {
     const old = handle
     if (owner && owner.handle === old) {
@@ -1166,6 +1597,8 @@ function mountPlayer(el) {
   root.addEventListener('mousedown', (e) => { if (e.target.closest('[data-act="shot"]')) e.preventDefault() })
   const paint = guard(() => {
     const p = state.play
+    const back = backButton(p?.info)
+    if (backHtml !== back) nav.innerHTML = backHtml = back
     main.hidden = side.hidden = !p; idle.hidden = !!p
     if (!p) {
       drop()
@@ -1181,7 +1614,7 @@ function mountPlayer(el) {
         let mounted
         const live = () => mounted && current(j) && p.handle === mounted && handle === mounted
         mounted = ctx.ui.mountVideoPlayer(video, {
-          source: p.source.id ? { found: p.source.id } : p.source, startAt: p.seekAt === null ? p.startAt : 0,
+          source: videoSource(p.source), startAt: p.seekAt === null ? p.startAt : 0,
           ...(n ? { next: { label: L('下一集', 'Next episode'), run: () => play(p.show, n) } } : {}),
           onState: (s) => { if (live()) { frame(); playerState(j, s) } },
           onError: (e) => { if (live()) { p.phase = 'finding'; drop(); playerError(j, e).catch((x) => stopWith(j, x)) } },
@@ -1197,12 +1630,15 @@ function mountPlayer(el) {
     if (now !== seen) { seen = now; side.querySelector('.fls-on')?.scrollIntoView({ block: 'nearest' }) }
   })
   const un = listen(root, (k, x, button) => {
-    const p = state.play; if (!p) return
+    const p = state.play
+    if (k === 'return') return returnToShow('player', p?.show)
+    if (!p) return
     ;({
+      test: () => testDialog(x, p.info),
       ep: () => play(p.show, Number(x), { road: p.road }), web: () => openOut(p.page), settings: openSettings, done: () => finished(p), detail: () => say('open', { show: p.show }),
       shot: () => capture(job, p, button),
-      again: async () => { if (p.err?.code === 'need-site') await allow([{ host: p.err.host, reason: L(`《${nameIn(p.info)}》要用`, `Needed for ${nameIn(p.info)}`) }], p.err.from); keepPos(); play(p.show, p.n, { road: p.road, seekAt: p.seekAt }) },
-      pass: async () => { if (await passCheck(p.err.page || p.page)) play(p.show, p.n, { road: p.road, seekAt: p.seekAt }) },
+      again: async () => { if (p.err?.code === 'need-site') await allow([{ host: p.err.host, reason: L(`《${nameIn(p.info)}》要用`, `Needed for ${nameIn(p.info)}`) }], p.err.from); if (state.play !== p) return; keepPos(); play(p.show, p.n, { road: p.road, seekAt: p.seekAt }) },
+      pass: async () => { if (await passCheck(p.err.page || p.page) && state.play === p) play(p.show, p.n, { road: p.road, seekAt: p.seekAt }) },
     })[k]?.()
   })
   subs.add(paint); paint()
@@ -1220,11 +1656,11 @@ const CSS_TEXT = `
 .fls-rt{flex:1;min-width:0}.fls-rt>b{display:block;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.fls-rt>small{display:block;overflow-wrap:anywhere}
 .fls-spin{display:block;flex:none;width:14px;height:14px;margin:0 8px;border-radius:50%;border:1.5px solid var(--overlay-medium);border-top-color:var(--text-muted);animation:fls-spin .9s linear infinite}@keyframes fls-spin{to{transform:rotate(1turn)}}@media (prefers-reduced-motion:reduce){.fls-spin{animation-duration:2.4s}}
 .fls-busy{opacity:.55}
-.fls-rules{height:100%;overflow:auto;padding:22px 20px 32px}.fls-rules>div{max-width:760px;margin:0 auto}.fls-top{display:flex;align-items:center;gap:8px;padding-bottom:14px}.fls-h{padding:26px 0 8px}
+.fls-rules{height:100%;overflow:auto;padding:22px 20px 32px}.fls-rules>div{max-width:760px;margin:0 auto}.fls-top{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding-bottom:14px}.fls-h{padding:26px 0 8px}
 .fls-card{padding:8px 12px;background:var(--bg-card)}.fls-card+.fls-card{border-top:1px solid var(--border)}.fls-first{border-radius:var(--radius-md) var(--radius-md) 0 0}.fls-last{border-radius:0 0 var(--radius-md) var(--radius-md)}.fls-first.fls-last{border-radius:var(--radius-md)}.fls-off .fls-rt{opacity:.55}
 .fls-sw{position:relative;width:32px;height:18px;flex:none;border:0;padding:0;border-radius:var(--radius-pill);background:var(--overlay-medium);cursor:pointer;transition:background var(--duration-fast) var(--ease-surface)}.fls-sw i{position:absolute;left:2px;top:2px;width:14px;height:14px;border-radius:50%;background:var(--bg-card);transition:transform var(--duration-fast) var(--ease-surface)}.fls-sw[aria-checked=true]{background:var(--accent-ink)}.fls-sw[aria-checked=true] i{transform:translateX(14px)}
 .fls-empty>div{min-height:56vh;display:grid}
-.fls-play{height:100%;container:fls/inline-size;overflow:auto}.fls-cols{display:flex;gap:20px;height:100%;padding:14px 16px}.fls-main{flex:1;min-width:0;display:flex;flex-direction:column;justify-content:center;gap:10px}.fls-idle{flex:1}
+.fls-play{height:100%;container:fls/inline-size;overflow:auto}.fls-cols{display:flex;gap:20px;height:calc(100% - 40px);padding:14px 16px}.fls-main{flex:1;min-width:0;display:flex;flex-direction:column;justify-content:center;gap:10px}.fls-idle{flex:1}
 .fls-stage{position:relative;width:100%;aspect-ratio:16/9;max-height:calc(100% - 64px);min-height:180px;padding-bottom:0}.fls-video{position:absolute;inset:0}
 .fls-cover{position:absolute;inset:0;display:grid;place-items:center;border-radius:var(--radius-md);background:var(--bg-card)}.fls-msg{display:grid;justify-items:center;gap:8px;padding:16px;text-align:center;max-width:420px}.fls-msg b{font-weight:600}.fls-msg small:empty{display:none}.fls-msg .fls-line{margin-top:6px;justify-content:center}
 .fls-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.fls-under{display:flex;align-items:center;gap:8px;min-height:44px}.fls-done{display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
@@ -1232,6 +1668,13 @@ const CSS_TEXT = `
 .fls-ep{display:flex;align-items:center;gap:10px;min-height:36px;padding:4px 10px;border:0;border-radius:var(--radius-sm);background:none;color:inherit;text-align:left;cursor:pointer;flex:none;transition:background var(--duration-fast) var(--ease-surface)}.fls-ep:hover{background:var(--overlay-light)}.fls-ep.fls-on{background:var(--overlay-medium)}.fls-ep:disabled{opacity:.4;cursor:default;background:none}
 .fls-ep>b{min-width:20px;font-weight:600;font-variant-numeric:tabular-nums}.fls-ep>span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.fls-ep .fls-ic{color:var(--text-muted)}
 @container fls (max-width:680px){.fls-cols{flex-direction:column;height:auto}.fls-main{flex:none;width:100%;justify-content:flex-start}.fls-stage{max-height:none}.fls-side{width:100%}.fls-side>.fls-eps{overflow:visible}.fls-idle{min-height:60vh}}
+.fls-failed,.fls-rules .fls-row{flex-wrap:wrap}.fls-failed .fls-rt,.fls-rules .fls-rt{flex:1 1 160px}
+.fls-back{height:40px;display:flex;align-items:center}.fls-play>.fls-back{padding:8px 16px 0}.fls-rules .fls-back{margin-bottom:14px}.fls-back .btn{max-width:100%}.fls-back span{overflow:hidden;text-overflow:ellipsis}
+.fls-msg{max-width:min(100%,420px);overflow-wrap:anywhere}.fls-cover{overflow:auto}
+.fls-preview{width:min(100%,260px);aspect-ratio:16/9;justify-self:center;position:relative}
+.fls-tests{overflow:auto;max-height:42vh;min-width:0}.fls-tests>div{padding:8px 0;overflow-wrap:anywhere}.fls-tests>div+div{border-top:1px solid var(--border)}
+.fls-step{display:grid;grid-template-columns:1fr auto minmax(74px,auto);gap:8px;align-items:baseline;padding:3px 0;font-variant-numeric:tabular-nums}.fls-step small{text-align:right}
+.fls-step[data-state=running],.fls-step[data-state=pass]>span+span{color:var(--accent-ink)}.fls-step[data-state=fail]{color:var(--danger)}.fls-step[data-state=skip]{color:var(--text-muted)}
 .fls-dlg{display:grid;gap:10px;padding:2px 0}.fls-in{width:100%;border:0;border-radius:var(--radius-sm);background:var(--overlay-light);color:var(--text);font:inherit;padding:8px 10px;resize:vertical}textarea.fls-in{font-family:var(--font-mono);font-size:var(--ui-font-meta);line-height:1.6}.fls-in:focus{outline:var(--focus-ring) solid var(--accent-ink)}
 .fls-dlg .fls-note{min-height:1.5em;color:var(--text-muted)}.fls-dlg .fls-tip{font-size:var(--ui-font-meta);color:var(--text-muted);line-height:1.6}.fls-box{display:grid;gap:8px}
 .fls-list{display:grid;gap:2px;max-height:min(46vh,380px);overflow:auto}.fls-ck,.fls-hit{display:flex;align-items:center;gap:10px;width:100%;min-height:36px;padding:4px 8px;border:0;border-radius:var(--radius-sm);background:none;color:inherit;text-align:left;cursor:pointer}.fls-ck:hover,.fls-hit:hover{background:var(--overlay-light)}.fls-ck span,.fls-hit span{flex:1;min-width:0;overflow-wrap:anywhere}.fls-ck input{margin:0;accent-color:var(--accent-ink)}
@@ -1245,12 +1688,12 @@ ctx.registerView({
   id: 'rules', title: { zh: '片源规则', en: 'Source rules' }, icon: 'globe', singleton: true,
   mount(el) {
     const root = document.createElement('div'); root.className = 'fls fls-rules'; const box = document.createElement('div'); root.append(box); el.append(root)
-    const p = pane(box), paint = guard(() => p.draw('rules', rulesParts())), un = listen(root, rulesAct)
+    const p = pane(box), paint = guard(() => p.draw('rules', [{ k: 'back', cls: 'fls-back', still: true, html: backButton(rulesFrom) }, ...rulesParts()])), un = listen(root, rulesAct)
     subs.add(paint); paint(); wake()
     return () => { subs.delete(paint); un(); p.dispose(); root.remove() }
   },
 })
-ctx.registerCommand({ id: `${APP.id}.rules`, title: () => L('Filifili：片源规则', 'Filifili: Source rules'), run: () => ctx.openView('rules') })
+ctx.registerCommand({ id: `${APP.id}.rules`, title: () => L('Filifili：片源规则', 'Filifili: Source rules'), run: () => openRules(ask()) })
 ctx.registerCommand({ id: `${APP.id}.player`, title: () => L('Filifili：播放页', 'Filifili: Player'), run: () => ctx.openView('player') })
 // 不登记设置页：Forsion 的设置里点「片源」就会直接到它的详情，收回网站许可的地方在那里。
 
@@ -1290,8 +1733,6 @@ const tellBase = () => {
   if (k !== drawnPick) { drawnPick = k; say('refresh') }
 }
 subs.add(paintPanel); subs.add(tellBase)
-const keepLast = () => { const p = state.play; if (p) writeLs('last', { show: p.show, n: p.n }) }
-subs.add(keepLast)
 
 const offSites = ctx.sites?.subscribe(() => { readSites() })
 const daily = setInterval(() => { if (woke) checkRepos({ auto: true }) }, HOUR) // 到没到一天由 checkRepos 自己看
