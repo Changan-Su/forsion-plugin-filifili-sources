@@ -572,12 +572,13 @@ async function through(fn, reason) {
 }
 
 // ── 搜 ─────────────────────────────────────────────────────────────────────
+let roadRevision = 0
 const chapters = new Map() // 规则名 + 网址 → { at, roads }
 async function roadsOf(rule, hit, { fresh, signal } = {}) {
   const k = `${rule.name}\n${rule.version}\n${hit.url}`, had = chapters.get(k)
   if (had && !fresh && Date.now() - had.at < 20 * 60e3) return had.roads
   const p = await page(core.showRequest(rule, hit), rule.api.chapters, signal), roads = core.readShow(rule, p.doc, p.url, hit, p.html)
-  chapters.set(k, { at: Date.now(), roads })
+  chapters.set(k, { at: Date.now(), roads }); roadRevision++
   if (chapters.size > 200) chapters.delete(chapters.keys().next().value)
   return roads
 }
@@ -674,15 +675,16 @@ async function checkRepos({ auto } = {}) {
 
 // ── 播放 ───────────────────────────────────────────────────────────────────
 /** 正在放的这一集。换集、换线路就换一个新的，旧的停掉。 */
-let job = null
+let job = null, captureBusy = false
 function play(show, n, o = {}) {
   const info = ask(show) || state.play?.info
   if (!info) return
   keepPos(); job?.stop.abort()
   job = { stop: new AbortController(), found: [], turn: 0, tries: { expired: 0, network: 0, asked: new Set() } }
-  state.play = { ...(state.play?.show === show ? { roads: state.play.roads } : {}), show, n, info, road: o.road ?? null, phase: 'finding', step: 'page', err: null, source: null, startAt: 0, told: false, pos: 0, dur: 0, page: '' }
+  state.play = { ...(state.play?.show === show ? { roads: state.play.roads } : {}), show, n, info, road: o.road ?? null, phase: 'finding', step: 'page', err: null, source: null, startAt: 0, seekAt: Number.isFinite(o.seekAt) ? o.seekAt : null, told: false, pos: 0, dur: 0, page: '' }
   ctx.openView('player')
-  publish(); find(job, state.play).catch((e) => { if (e.code !== 'stopped') stopWith(job, e) })
+  const j = job
+  publish(); find(j, state.play).catch((e) => { if (e.code !== 'stopped') stopWith(j, e) })
 }
 const current = (j) => j === job && !j.stop.signal.aborted
 function stopWith(j, e) { if (j !== job || off.signal.aborted) return; if (!e.code) console.error('[sources]', e); Object.assign(state.play, { phase: 'error', err: e.code ? e : core.fail('no-video') }); publish() }
@@ -718,7 +720,7 @@ async function find(j, p, { again } = {}) {
   alive()
   j.turn = 0
   if (!ctx.ui.mountVideoPlayer) throw core.fail('no-player')
-  p.startAt = again ? p.pos : core.posOf(state.doc, p.show, p.n)?.t ?? 0
+  p.startAt = p.seekAt !== null ? 0 : again ? p.pos : core.posOf(state.doc, p.show, p.n)?.t ?? 0
   p.source = j.found[0]; p.phase = 'ready'; p.key = {}; publish()
 }
 async function videosIn(j, url) {
@@ -737,8 +739,8 @@ const followOf = (j, p) => { const host = core.hostOf(p.page); return j.found[j.
 async function playerError(j, e) {
   if (!current(j)) return
   const p = state.play
-  if (e.position > 0) p.pos = e.position
-  const retry = () => { p.startAt = p.pos; p.source = j.found[j.turn]; p.phase = 'ready'; p.key = {}; publish() }
+  if (Number.isFinite(e.position) && e.position >= 0) p.pos = e.position
+  const retry = () => { p.startAt = p.seekAt === null ? p.pos : 0; p.source = j.found[j.turn]; p.phase = 'ready'; p.key = {}; publish() }
   if (e.reason === 'not-allowed') {
     await readSites()
     if (!current(j)) return
@@ -775,22 +777,48 @@ function finished(p) {
   change(core.putPos(p.show, p.n, 0, 0, Date.now())).catch(() => {})
   publish()
 }
+// seek 在播放器接通前可能没有效果。续播会忽略最后三秒，笔记跳转要等实际位置确认。
+function jump(p, s = p.handle?.state()) {
+  clearTimeout(p.seekTimer)
+  if (p.seekAt === null || !p.handle || !s || s.phase === 'opening' || !s.duration) return
+  if (p.seekAt > s.duration) {
+    p.seekAt = null
+    toast(L('这个时间超出了视频长度。', 'This time is past the end of the video.'), { level: 'warning', key: 'seek' })
+    return
+  }
+  if (p.video?.seeking) return
+  const reported = p.video?.readyState >= 2 && Number.isFinite(p.video.currentTime) ? p.video.currentTime : s.position
+  // 跳到之后可能已经接着放了一小段，不能再拉回去。
+  if (reported > p.seekAt - 0.25 && reported < p.seekAt + 2) {
+    p.pos = reported; p.seekAt = null
+    return
+  }
+  p.handle.seek(p.seekAt)
+  if (p.seekAt !== null) p.seekTimer = setTimeout(() => { if (!off.signal.aborted && state.play === p && p.handle) jump(p) }, 350)
+}
 function playerState(j, s) {
   if (!current(j)) return
-  const p = state.play, was = p.phase
-  if (s.position > 0) p.pos = s.position
+  const p = state.play, was = p.mediaPhase, last = p.pos, pending = p.seekAt !== null
+  if (Number.isFinite(s.position) && s.position >= 0) p.pos = s.position
   if (s.duration) p.dur = s.duration
-  if (s.phase === 'playing' && s.position > 0) { p.ran = (p.ran || 0) + 1; if (p.ran > 30) j.tries.expired = j.tries.network = 0 }
-  // 拖到结尾看一眼不算：至少真的放过一会儿。
-  if ((s.phase === 'ended' || (s.phase === 'playing' && core.watched(p.pos, p.dur))) && (p.ran || 0) >= 3) finished(p)
-  if (s.phase === 'paused' || Date.now() - savedAt > 15e3) keepPos()
-  p.phase = 'playing'; if (was !== 'playing') publish()
+  p.phase = 'playing'; p.mediaPhase = s.phase
+  if (pending) jump(p, s)
+  if (!pending && was === 'playing' && p.pos > last) {
+    p.ran = (p.ran || 0) + Math.min(1, p.pos - last)
+    if (p.ran > 30) j.tries.expired = j.tries.network = 0
+  }
+  // 跳到片尾不算看完，跳转后重新累计播放时间。
+  if (!pending && (s.phase === 'ended' || (s.phase === 'playing' && core.watched(p.pos, p.dur))) && p.ran >= 3) finished(p)
+  if (!pending && (s.phase === 'paused' || Date.now() - savedAt > 15e3)) keepPos()
+  if (was !== s.phase) publish()
 }
 const nextOf = (p) => { const e = epOf(p.info, p.n + 1); return e && e.aired !== false ? e.n : null }
 
 // ── 画界面 ─────────────────────────────────────────────────────────────────
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
-const ic = (n, size = 14) => `<i class="fls-ic" data-ic="${n}" data-size="${size}"></i>`
+// 宿主的图标表里没有相机
+const CAMERA = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5h6l2 3h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1h3z"/><circle cx="12" cy="13" r="3.2"/></svg>'
+const ic = (n, size = 14) => (n === 'camera' ? `<i class="fls-ic">${CAMERA}</i>` : `<i class="fls-ic" data-ic="${n}" data-size="${size}"></i>`)
 const btn = (act, label, icon = '', cls = 'ghost', more = '') => `<button type="button" class="btn sm ${cls}" data-act="${esc(act)}"${more}>${icon ? ic(icon) : ''}<span>${esc(label)}</span></button>`
 const ib = (act, icon, tip) => `<button type="button" class="fls-ib" data-act="${esc(act)}" aria-label="${esc(tip)}" data-tip="${esc(tip)}">${ic(icon, 16)}</button>`
 const SPIN = '<i class="fls-spin" aria-hidden="true"></i>'
@@ -1075,9 +1103,31 @@ function coverParts(p) {
   if (p.phase === 'finding') return [{ k: 'wait', cls: 'fls-msg', html: `${SPIN}<small>${esc(p.step === 'page' ? L('正在打开片源…', 'Opening the source…') : L('正在找视频地址…', 'Finding the video…'))}</small>` }]
   return []
 }
+const canCapture = (p) => !!p.frame && typeof p.handle?.capture === 'function'
+async function capture(j, p, button) {
+  const handle = p.handle, focused = document.activeElement === button
+  if (captureBusy || !current(j) || !canCapture(p)) return
+  captureBusy = true; publish()
+  try {
+    const { position, bytes, mime, width, height } = await handle.capture({ maxWidth: 1280 })
+    if (!current(j) || p.handle !== handle) return
+    const d = say('shot', { show: p.show, episode: p.n, seconds: position, image: { bytes, mime, width, height } })
+    if (!d.done?.then) throw core.fail('no-receiver')
+    await d.done
+  } catch {
+    if (!off.signal.aborted) toast(L('截图没有存上，请再试一次。', 'Could not save the screenshot. Try again.'), { level: 'warning', key: 'shot' })
+  } finally {
+    captureBusy = false
+    if (!off.signal.aborted) publish()
+    if (focused && current(j) && document.activeElement === document.body) queueMicrotask(() => {
+      if (p.handle === handle && document.activeElement === document.body) p.video?.closest('.fls-main')?.querySelector('[data-act="shot"]')?.focus({ preventScroll: true })
+    })
+  }
+}
 function underParts(p) {
   const e = epOf(p.info, p.n), done = p.told || (p.info.watched || 0) >= p.n
-  return [{ k: 'under', still: true, cls: 'fls-under', html: `<div class="fls-rt"><b>${esc(nameIn(p.info))}　${esc(epText(e?.label ?? p.n))}</b><small>${esc([e?.title, p.rule, p.road !== null && p.roads?.length > 1 ? roadText(p.roads[p.road], p.road) : ''].filter(Boolean).join(' · '))}</small></div>${p.page && p.phase !== 'error' ? ib('web', 'external-link', L('在浏览器打开', 'Open in browser')) : ''}${done ? `<small class="fls-done">${ic('check')}${esc(L('看过了', 'Watched'))}</small>` : btn('done', L('看完了', 'Watched it'), 'check')}` }]
+  const shot = typeof p.handle?.capture === 'function' ? btn('shot', captureBusy ? L('正在截图…', 'Taking screenshot…') : L('截图记一笔', 'Capture a note'), 'camera', 'ghost', captureBusy || !canCapture(p) ? ' disabled' : '') : ''
+  return [{ k: 'under', still: true, cls: 'fls-under', html: `<div class="fls-rt"><b>${esc(nameIn(p.info))}　${esc(epText(e?.label ?? p.n))}</b><small>${esc([e?.title, p.rule, p.road !== null && p.roads?.length > 1 ? roadText(p.roads[p.road], p.road) : ''].filter(Boolean).join(' · '))}</small></div>${p.page && p.phase !== 'error' ? ib('web', 'external-link', L('在浏览器打开', 'Open in browser')) : ''}${shot}${done ? `<small class="fls-done">${ic('check')}${esc(L('看过了', 'Watched'))}</small>` : btn('done', L('看完了', 'Watched it'), 'check')}` }]
 }
 function sideParts(p) {
   const roads = p.roads || [], road = p.road ?? 0, eps = (p.info.episodes || []).filter((e) => e.aired !== false || e.n === p.n), all = eps.length ? [...eps].reverse() : (roads[road]?.eps || []).map((e, i) => ({ n: i + 1, label: e.label, title: '' }))
@@ -1091,8 +1141,29 @@ function mountPlayer(el) {
   root.innerHTML = '<div class="fls-cols"><div class="fls-main"><div class="fls-stage"><div class="fls-video"></div><div class="fls-cover"></div></div><div class="fls-foot"></div></div><aside class="fls-side"></aside><div class="fls-idle"></div></div>'
   el.append(root)
   const [main, side, idle] = root.firstChild.children, [stage, foot] = main.children, [video, cover] = stage.children, panes = [cover, foot, side, idle].map(pane)
-  let handle = null, key = null, seen = ''
-  const drop = () => { handle?.dispose(); handle = null; key = null }
+  let handle = null, owner = null, key = null, seen = ''
+  const drop = () => {
+    const old = handle
+    if (owner && owner.handle === old) {
+      clearTimeout(owner.seekTimer)
+      Object.assign(owner, { handle: null, mediaPhase: null, video: null, frame: false })
+      publish()
+    }
+    owner = handle = key = null
+    old?.dispose()
+  }
+  const frame = () => {
+    if (!owner || owner.handle !== handle) return
+    const v = owner.video = video.querySelector('video')
+    const ready = !!v && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0 && !v.seeking && !v.error
+    if (owner.frame !== ready) { owner.frame = ready; publish() }
+  }
+  for (const event of ['loadeddata', 'canplay', 'playing', 'seeking', 'seeked', 'emptied', 'error']) video.addEventListener(event, (e) => {
+    if (e.target !== video.querySelector('video')) return
+    frame()
+    if (owner && ['loadeddata', 'canplay', 'seeked'].includes(event) && owner.seekAt !== null) jump(owner)
+  }, true)
+  root.addEventListener('mousedown', (e) => { if (e.target.closest('[data-act="shot"]')) e.preventDefault() })
   const paint = guard(() => {
     const p = state.play
     main.hidden = side.hidden = !p; idle.hidden = !!p
@@ -1105,9 +1176,19 @@ function mountPlayer(el) {
     if (!live || (key && key !== p.key)) drop()
     if (live && !handle && p.source) {
       const j = job, n = nextOf(p); key = p.key
-      if (p.phase === 'playing') p.startAt = p.pos // 视图挪了位置重新挂：从刚才那里接着放
+      if (p.phase === 'playing' && p.seekAt === null) p.startAt = p.pos // 视图挪了位置重新挂：从刚才那里接着放
       try {
-        handle = ctx.ui.mountVideoPlayer(video, { source: p.source.id ? { found: p.source.id } : p.source, startAt: p.startAt, ...(n ? { next: { label: L('下一集', 'Next episode'), run: () => play(p.show, n) } } : {}), onState: (s) => playerState(j, s), onError: (e) => { playerError(j, e).catch((x) => stopWith(j, x)) } })
+        let mounted
+        const live = () => mounted && current(j) && p.handle === mounted && handle === mounted
+        mounted = ctx.ui.mountVideoPlayer(video, {
+          source: p.source.id ? { found: p.source.id } : p.source, startAt: p.seekAt === null ? p.startAt : 0,
+          ...(n ? { next: { label: L('下一集', 'Next episode'), run: () => play(p.show, n) } } : {}),
+          onState: (s) => { if (live()) { frame(); playerState(j, s) } },
+          onError: (e) => { if (live()) { p.phase = 'finding'; drop(); playerError(j, e).catch((x) => stopWith(j, x)) } },
+        })
+        owner = p; p.handle = handle = mounted
+        frame(); publish()
+        if (p.seekAt !== null) jump(p)
       } catch (e) { console.error('[sources]', e); queueMicrotask(() => stopWith(j, core.fail('no-player'))) }
     }
     panes[0].draw(p.phase === 'error' ? 'error' : 'cover', coverParts(p)); cover.hidden = live
@@ -1115,12 +1196,13 @@ function mountPlayer(el) {
     const now = `${p.show}:${p.n}`
     if (now !== seen) { seen = now; side.querySelector('.fls-on')?.scrollIntoView({ block: 'nearest' }) }
   })
-  const un = listen(root, (k, x) => {
+  const un = listen(root, (k, x, button) => {
     const p = state.play; if (!p) return
     ;({
       ep: () => play(p.show, Number(x), { road: p.road }), web: () => openOut(p.page), settings: openSettings, done: () => finished(p), detail: () => say('open', { show: p.show }),
-      again: async () => { if (p.err?.code === 'need-site') await allow([{ host: p.err.host, reason: L(`《${nameIn(p.info)}》要用`, `Needed for ${nameIn(p.info)}`) }], p.err.from); keepPos(); play(p.show, p.n, { road: p.road }) },
-      pass: async () => { if (await passCheck(p.err.page || p.page)) play(p.show, p.n, { road: p.road }) },
+      shot: () => capture(job, p, button),
+      again: async () => { if (p.err?.code === 'need-site') await allow([{ host: p.err.host, reason: L(`《${nameIn(p.info)}》要用`, `Needed for ${nameIn(p.info)}`) }], p.err.from); keepPos(); play(p.show, p.n, { road: p.road, seekAt: p.seekAt }) },
+      pass: async () => { if (await passCheck(p.err.page || p.page)) play(p.show, p.n, { road: p.road, seekAt: p.seekAt }) },
     })[k]?.()
   })
   subs.add(paint); paint()
@@ -1175,9 +1257,38 @@ ctx.registerCommand({ id: `${APP.id}.player`, title: () => L('Filifili：播放�
 const on = (name, fn) => window.addEventListener(`${APP.base}:${name}`, fn, { signal: off.signal })
 on('changed', () => { paintPanel(); if (state.play) { const i = ask(state.play.show); if (i) { state.play.info = i; publish() } } })
 // 分集列表每一行的播放键由 Filifili 画，选好片源的番才有。
-on('player', (e) => { const id = e.detail?.show, pick = state.doc?.picks[id]; if (pick && itemOf(pick.rule)?.on !== false && !state.runs.has(id)) { e.detail.play = (n) => play(id, n); e.detail.has = (n) => !pick.latest || n <= pick.latest } })
+on('player', (e) => {
+  const id = e.detail?.show, pick = state.doc?.picks[id]
+  const item = pick && itemOf(pick.rule), rule = item && item.on !== false && ruleOf(item).rule
+  if (!rule || state.runs.has(id)) return
+  const info = ask(id), roads = chapters.get(`${rule.name}\n${rule.version}\n${pick.url}`)?.roads
+  e.detail.play = (n) => play(id, n)
+  e.detail.has = (n) => {
+    const ep = epOf(info, n)
+    return Number.isInteger(n) && n > 0 && ep?.aired !== false && (!info?.total || n <= info.total)
+      && (roads ? core.findRoad(roads, pick.road, n, ep?.label ?? n) >= 0 : !pick.latest || n <= pick.latest)
+  }
+  e.detail.seek = (n, seconds) => {
+    if (!Number.isFinite(seconds) || seconds < 0 || !e.detail.has(n)) return false
+    const p = state.play
+    if (p?.show === id && p.n === n && p.phase !== 'error') {
+      p.seekAt = seconds; p.ran = 0
+      ctx.openView('player')
+      if (p.handle && p.mediaPhase) jump(p)
+    } else play(id, n, { seekAt: seconds })
+    return true
+  }
+  e.detail.now = () => {
+    const p = state.play, s = p?.show === id && p.phase === 'playing' && p.handle?.state()
+    return s && ['playing', 'paused'].includes(s.phase) && Number.isFinite(s.position) && s.position >= 0 ? { episode: p.n, seconds: s.position } : null
+  }
+})
 let drawnPick = ''
-const tellBase = () => { const k = shown ? JSON.stringify([shown.id, state.doc?.picks[shown.id] || null, state.runs.has(shown.id), active().length]) : ''; if (k !== drawnPick) { drawnPick = k; say('refresh') } }
+const tellBase = () => {
+  const p = state.play, live = p?.handle && ['playing', 'paused'].includes(p.mediaPhase)
+  const k = JSON.stringify([shown?.id, state.doc?.picks, [...state.runs.keys()], active().map(core.nameOf), roadRevision, live ? [p.show, p.n] : null])
+  if (k !== drawnPick) { drawnPick = k; say('refresh') }
+}
 subs.add(paintPanel); subs.add(tellBase)
 const keepLast = () => { const p = state.play; if (p) writeLs('last', { show: p.show, n: p.n }) }
 subs.add(keepLast)

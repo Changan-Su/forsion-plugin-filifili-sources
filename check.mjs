@@ -104,9 +104,116 @@ T('播放位置：每集一份，看完清掉，只留最近的；到结尾附�
 })
 T('包里没有规则、没有网站，清单对得上', () => {
   const m = JSON.parse(readFileSync(join(root, 'manifest.json'), 'utf8')); A.deepEqual([m.id, m.extends.id, m.apiVersion, m.userSites, m.network, m.syncData], ['filifili-sources', 'filifili', 2, true, undefined, undefined])
+  A.equal(m.extends.minVersion, '0.3.0')
   A.match(readFileSync(join(root, 'CHANGELOG.md'), 'utf8'), new RegExp(`^## ${m.version.replaceAll('.', '\\.')} `, 'm'))
   // 代码里只该有 GitHub 仓库页换成直接地址用到的那两个主机名
   A.deepEqual([...new Set([...SRC.matchAll(/https?:\\?\/\\?\/([a-z0-9][\w\\.-]*\.[a-z]{2,})/gi)].map((x) => x[1].replaceAll('\\', '')))].sort(), ['github.com', 'raw.githubusercontent.com']); A.ok(!/\beval\(|new Function|import\(/.test(SRC))
+})
+// 只搭播放器挂载点和按钮事件，界面的尺寸与图像解码交给窗口台架。
+async function playerBench() {
+  const win = new EventTarget(), b = { shots: [], notices: [], views: [], mounts: [], refresh: 0, watched: 0 }
+  const box = (...children) => ({
+    children, get firstChild() { return this.children[0] }, events: {},
+    addEventListener(k, fn) { this.events[k] = fn }, removeEventListener(k) { delete this.events[k] },
+    contains: (e) => !!e, replaceChildren() { this.children = [] }, prepend(e) { this.children.unshift(e) },
+    after() {}, remove() {}, removeAttribute() {}, setAttribute() {}, querySelectorAll: () => [], querySelector: () => null,
+    set innerHTML(s) {
+      this.html = s
+      if (s.includes('fls-cols')) {
+        const stage = box(), foot = box()
+        this.children = [box(box(box(stage, box()), foot), box(), box())]
+        b.foot = foot; stage.querySelector = () => b.video
+      }
+    },
+  })
+  const rule = core.rule(RULE), pick = { rule: rule.name, url: BASE + 'show/1', latest: 4, road: 0, count: 1 }
+  const doc = { ...core.blank(), rules: [{ raw: RULE }], picks: { 1: pick } }
+  const info = { id: 1, title: '晨雾邮局', episodes: [1, 2, 3, 4].map((n) => ({ n, label: String(n), aired: n < 4 })) }
+  const roads = [{ eps: [1, 2, 4].map((n) => ({ label: String(n), url: BASE + n + '.mp4' })) }]
+  const ctx = {
+    base: { view: () => ({ insert() {} }) }, registerView(v) { if (v.id === 'player') b.mount = v.mount }, registerCommand() {},
+    openView: (id) => b.views.push(id), notify: (m) => b.notices.push(m), loadData: async () => doc, saveData: async () => {},
+    sites: { subscribe() {}, request: async () => { b.allowed = true }, list: async () => [
+      { host: 'shows.example', state: 'allowed' }, ...(b.allowed ? [{ host: 'video.example', state: 'allowed' }] : []),
+    ] }, net: {},
+    ui: { mountVideoPlayer(el, opts) {
+      b.video = { readyState: 0, videoWidth: 0 }
+      const h = {
+        opts, seeks: [], last: { phase: 'opening', position: 0, duration: 0 }, state: () => h.last,
+        report(phase, position = 0) { h.last = { phase, position, duration: 24 }; opts.onState(h.last) },
+        seek: (t) => h.seeks.push(t), dispose() { h.disposed = true },
+        async capture() { b.captures++; if (b.fail) throw Error(); return { position: 8.75, bytes: new Uint8Array([255, 216, 255]), mime: 'image/jpeg', width: 8, height: 6 } },
+      }
+      if (b.old) delete h.capture
+      b.mounts.push(h); return h
+    } },
+  }
+  const on = (name, fn) => win.addEventListener('filifili:' + name, (e) => fn(e.detail))
+  on('ask', (d) => { if (d.show === 1) d.answer = info })
+  on('refresh', () => b.refresh++)
+  on('watched', (d) => { b.watched++; d.heard = true })
+  on('shot', (d) => { b.shots.push(d); if (!b.silent) d.done = b.done ?? Promise.resolve(true) })
+  const code = SRC.replace('queueMicrotask(paintPanel)', 'ctx.test = { state, boot, chapters, say, publish }; $&')
+  const errors = [], log = { error: (...args) => errors.push(args), warn: (...args) => errors.push(args) }
+  const stop = new Function('ctx', 'window', 'document', 'navigator', 'setInterval', 'console', code)(ctx, win, { createElement: () => box() }, {}, () => 0, log)
+  b.stop = () => { stop(); A.deepEqual(errors, []) }
+  await ctx.test.boot
+  ctx.test.chapters.set([rule.name, rule.version, pick.url].join('\n'), { at: Date.now(), roads })
+  b.captures = 0; b.state = ctx.test.state; b.publish = ctx.test.publish
+  b.player = () => ctx.test.say('player', { show: 1 })
+  b.open = () => b.mount({ append(el) { b.root = el } })
+  b.click = () => b.root.events.click({ target: { closest: () => ({ dataset: { act: 'shot' } }) } })
+  b.button = () => b.foot.firstChild.html.match(/data-act="shot"[^>]*/)?.[0]
+  return b
+}
+const tick = () => new Promise((resolve) => setImmediate(resolve))
+T('截图：首帧、点击、存好前换集、失败、未接收和旧播放器', async () => {
+  const b = await playerBench()
+  b.player().play(1); await tick(); let close = b.open(), h = b.mounts.at(-1)
+  h.report('opening'); await tick(); A.match(b.button(), /disabled/); A.equal(b.player().now(), null)
+  h.report('paused'); await tick(); A.match(b.button(), /disabled/)
+  Object.assign(b.video, { readyState: 2, videoWidth: 8, videoHeight: 6 }); h.report('playing', 3); await tick()
+  A.doesNotMatch(b.button(), /disabled/)
+  const count = b.refresh
+  h.report('playing', 4); h.report('playing', 5); await tick(); A.equal(b.refresh, count)
+  h.last.position = 5.8; A.deepEqual(b.player().now(), { episode: 1, seconds: 5.8 })
+  h.report('paused', 0); A.equal(b.player().now().seconds, 0); A.equal(b.state.play.pos, 0)
+  b.click(); b.click(); await tick()
+  A.equal(b.captures, 1); A.equal(b.shots[0].seconds, 8.75); A.equal(b.shots[0].image.width, 8); A.doesNotMatch(b.button(), /disabled/)
+  let finish
+  b.done = new Promise((r) => { finish = r }); b.click(); await tick(); A.match(b.button(), /disabled/)
+  b.player().play(2); await tick(); A.ok(h.disposed); h.report('playing', 12)
+  h = b.mounts.at(-1); Object.assign(b.video, { readyState: 2, videoWidth: 8, videoHeight: 6 }); h.report('playing', 1); await tick()
+  A.ok(b.refresh > count); A.equal(b.player().now().episode, 2)
+  b.click(); A.equal(b.captures, 2); finish(false); await tick(); A.equal(b.notices.length, 0)
+  for (const kind of ['fail', 'silent']) {
+    b[kind] = true; b.click(); await tick(); b[kind] = false; A.doesNotMatch(b.button(), /disabled/)
+  }
+  A.equal(b.notices.length, 2)
+  h.report('ended', 24); await tick(); A.equal(b.player().now(), null)
+  close(); b.old = true; close = b.open(); A.equal(b.button(), undefined); close(); b.stop()
+})
+T('播放事件：同集、重挂、切集和片尾跳转，拒绝越界、未播、缺集和删除的规则', async () => {
+  const b = await playerBench(), api = b.player()
+  A.deepEqual([0, 1, 2, 3, 4].map(api.has), [false, true, true, false, false])
+  api.play(1); await tick(); let close = b.open(), h = b.mounts.at(-1)
+  h.report('playing', 4); api.seek(1, 5940); A.equal(b.state.play.pos, 4); A.deepEqual(h.seeks, [])
+  api.seek(1, 8); A.equal(b.views.length, 3); A.equal(b.mounts.length, 1); A.deepEqual(h.seeks, [8])
+  h.report('paused', 4); A.equal(b.state.play.seekAt, 8); h.report('paused', 8); A.equal(b.state.play.seekAt, null)
+  close(); await tick(); A.equal(b.player().now(), null)
+  api.seek(1, 22); A.equal(b.views.at(-1), 'player'); close = b.open(); h = b.mounts.at(-1)
+  A.equal(h.opts.startAt, 0); h.report('opening'); A.deepEqual(h.seeks, []); h.report('paused'); A.deepEqual(h.seeks, [22])
+  h.report('paused', 22); api.seek(2, 23); await tick(); h = b.mounts.at(-1)
+  A.equal(h.opts.startAt, 0); h.report('playing', 0); A.deepEqual(h.seeks, [23])
+  h.opts.onError({ reason: 'not-allowed', hosts: ['video.example'], position: 2 }); await tick()
+  A.ok(b.allowed && h.disposed); h = b.mounts.at(-1); h.report('paused', 2); A.deepEqual(h.seeks, [23])
+  h.report('playing', 23); h.report('ended', 24); A.equal(b.watched, 0)
+  h.report('playing', 5); for (const t of [6, 7, 8, 9]) h.report('playing', t)
+  api.seek(2, 23); h.report('playing', 23); h.report('ended', 24); A.equal(b.watched, 0)
+  h.report('playing', 17); for (const t of [18, 19, 20, 21, 22, 23]) h.report('playing', t)
+  A.equal(b.watched, 1); await tick()
+  b.state.doc.rules = []; b.publish(); await tick(); A.equal(b.player().seek, undefined)
+  close(); b.stop()
 })
 
 let bad = 0

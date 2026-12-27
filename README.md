@@ -1,19 +1,19 @@
 # 片源
 
-[Filifili](../forsion-plugin-filifili) 的拓展。按你自己添加的规则，到你允许的网站搜一部番，选好片源后在 Forsion 里播放，看完自动记进度。
+[Filifili](https://github.com/Changan-Su/forsion-plugin-filifili) 的拓展。按你自己添加的规则，到你允许的网站搜一部番，选好片源后在 Forsion 里播放，看完自动记进度。
 
 **它不带任何规则，不推荐网站，也不预填网址。** 规则指向别人的网站，上面的视频可能没有授权，能不能看由你自己判断。
 
 ## 怎么用
 
-要先装 Filifili 0.2.0 以上，和带有网站许可、视频播放接口的 Forsion 桌面版。只在桌面版能用。
+要先装 Filifili 0.3.0 以上，和带有网站许可、视频播放接口的 Forsion 桌面版。只在桌面版能用。
 
 1. 打开 Filifili 里的一部番，中间多一块「片源」，点「添加规则」。
 2. 粘贴规则内容，或从文件导入，或填一个规则仓库的网址再挑要用的。认 Kazumi 的规则格式，级别到 10。
 3. 点「下一步」，Forsion 弹出一个窗口，列出这些规则要访问的网站。勾上愿意给的，点允许。
 4. 每个网站一行搜索结果。名字一样的直接点「用这个」，有好几个的点「看结果」挑。选好会记住。
 5. 点「播放第 N 集」，或分集里每一行后面的播放键。视频常放在另一个网址，第一次播放时会再问一次；勾上「以后这个网站的视频放在别的地址，也直接播放」，以后就不再问。
-6. 播放页右边选集、换线路。放到 92% 或放完，就告诉 Filifili 记成看过，可以撤销。没放完的下次接着上次的位置放。
+6. 播放页右边选集、换线路。支持截图的版本会在下方显示「截图记一笔」，把当前画面和时间交给 Filifili 的观看笔记。点笔记里的时间，跳到对应集数和时间点。放到 92% 或放完，就告诉 Filifili 记成看过，可以撤销。没放完的下次接着上次的位置放。
 
 播不了时，播放页会写明原因，并给「在浏览器打开」。
 
@@ -44,10 +44,11 @@
 
 An add-on for Filifili. It uses rules you add yourself to search websites you allow, plays the source you choose inside Forsion, and records what you finished. **It comes with no rules, recommends no websites and fills in no addresses.** Rules point to websites run by others whose videos may not be authorized. Decide for yourself whether to watch.
 
-- Needs Filifili 0.2.0 or later and a Forsion desktop version with website permissions and video playback for plugins.
+- Needs Filifili 0.3.0 or later and a Forsion desktop version with website permissions and video playback for plugins.
 - Open a show in Filifili and choose **Add rules**. Paste rules, import a file, or enter a repository's address. The Kazumi rule format works up to level 10.
 - Forsion asks which websites to allow. Take one back in Settings → Plugins → Sources; it applies at once.
 - Choose a source and play. Video is often at another address, so you are asked once more the first time.
+- When the player supports capture, choose **Capture a note** below it to send the current frame and time to Filifili watch notes. Select a time in a note to jump to that episode and position.
 - An episode counts as watched at 92% or at the end, and you can undo it. Unfinished episodes resume where you stopped.
 - It can't play DRM-protected video or video behind a sign-in. You complete a website's own check yourself. No ad removal, downloads or danmaku, and no phone support.
 - Rules, chosen sources and positions stay on this computer.
